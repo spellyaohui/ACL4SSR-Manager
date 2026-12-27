@@ -33,11 +33,13 @@ export function ruleRecordToManaged(rule: Rule): ManagedRule {
     category: rule.category,
     type: toClashType(rule.type),
     value: rule.value,
+    noResolve: rule.noResolve,
     policyGroup: rule.policyGroup,
     mode: rule.mode,
     enabled: rule.enabled,
     priority: rule.priority,
     note: rule.note,
+    remoteRulesetId: rule.remoteRulesetId,
   };
 }
 

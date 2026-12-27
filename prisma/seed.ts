@@ -107,10 +107,47 @@ async function ensureSchema() {
       CONSTRAINT "ProfileSource_profileId_fkey" FOREIGN KEY ("profileId") REFERENCES "Profile" ("id") ON DELETE CASCADE ON UPDATE CASCADE
     )
   `);
+  const columns = await prisma.$queryRaw<Array<{ name: string }>>`PRAGMA table_info("ProfileSource")`;
+  for (const [name, definition] of Object.entries({
+    manualUpdate: "BOOLEAN NOT NULL DEFAULT false",
+    nodeCache: "TEXT", nodeVersion: "TEXT", nodeCount: "INTEGER NOT NULL DEFAULT 0",
+    nodeCachedAt: "DATETIME", nodeAttemptAt: "DATETIME", nodeError: "TEXT",
+  })) {
+    if (!columns.some((column) => column.name === name)) {
+      await prisma.$executeRawUnsafe(`ALTER TABLE "ProfileSource" ADD COLUMN "${name}" ${definition}`);
+    }
+  }
+  await prisma.$executeRawUnsafe(`
+    CREATE TABLE IF NOT EXISTS "SubscriptionSnapshot" (
+      "profileId" TEXT NOT NULL PRIMARY KEY REFERENCES "Profile"("id") ON DELETE CASCADE,
+      "signature" TEXT NOT NULL, "body" TEXT NOT NULL, "generatedAt" DATETIME
+    )
+  `);
+  await prisma.$executeRawUnsafe(`
+    CREATE TABLE IF NOT EXISTS "RemoteRuleset" (
+      "id" TEXT NOT NULL PRIMARY KEY,
+      "profileId" TEXT NOT NULL,
+      "name" TEXT NOT NULL,
+      "url" TEXT NOT NULL,
+      "policyGroup" TEXT NOT NULL,
+      "category" TEXT NOT NULL DEFAULT 'AI',
+      "enabled" BOOLEAN NOT NULL DEFAULT true,
+      "lastSyncedAt" DATETIME,
+      "lastStatus" TEXT,
+      "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      "updatedAt" DATETIME NOT NULL,
+      CONSTRAINT "RemoteRuleset_profileId_fkey" FOREIGN KEY ("profileId") REFERENCES "Profile" ("id") ON DELETE CASCADE ON UPDATE CASCADE
+    )
+  `);
+  const remoteColumns = await prisma.$queryRaw<Array<{ name: string }>>`PRAGMA table_info("RemoteRuleset")`;
+  if (!remoteColumns.some(column => column.name === "syncIntervalHours")) {
+    await prisma.$executeRawUnsafe(`ALTER TABLE "RemoteRuleset" ADD COLUMN "syncIntervalHours" INTEGER NOT NULL DEFAULT 24`);
+  }
   await prisma.$executeRawUnsafe(`
     CREATE TABLE IF NOT EXISTS "Rule" (
       "id" TEXT NOT NULL PRIMARY KEY,
       "profileId" TEXT NOT NULL,
+      "remoteRulesetId" TEXT,
       "category" TEXT NOT NULL DEFAULT 'General',
       "type" TEXT NOT NULL,
       "value" TEXT NOT NULL,
@@ -125,6 +162,23 @@ async function ensureSchema() {
       CONSTRAINT "Rule_profileId_fkey" FOREIGN KEY ("profileId") REFERENCES "Profile" ("id") ON DELETE CASCADE ON UPDATE CASCADE
     )
   `);
+  const snapshotColumns = await prisma.$queryRaw<Array<{ name: string }>>`PRAGMA table_info("SubscriptionSnapshot")`;
+  if (!snapshotColumns.some(column => column.name === "generatedAt")) {
+    await prisma.$executeRawUnsafe(`ALTER TABLE "SubscriptionSnapshot" ADD COLUMN "generatedAt" DATETIME`);
+  }
+  const ruleColumns = await prisma.$queryRaw<Array<{ name: string }>>`PRAGMA table_info("Rule")`;
+  if (!ruleColumns.some(column => column.name === "remoteRulesetId")) {
+    await prisma.$executeRawUnsafe(`ALTER TABLE "Rule" ADD COLUMN "remoteRulesetId" TEXT`);
+  }
+  if (!ruleColumns.some(column => column.name === "noResolve")) {
+    await prisma.$executeRawUnsafe(`ALTER TABLE "Rule" ADD COLUMN "noResolve" BOOLEAN NOT NULL DEFAULT false`);
+  }
+  // 旧版批量导入曾把 no-resolve 存到策略组名末尾。
+  await prisma.$executeRaw`UPDATE "Rule"
+    SET "noResolve" = true, "policyGroup" = trim(substr("policyGroup", 1, instr("policyGroup", ',') - 1)),
+        "updatedAt" = CURRENT_TIMESTAMP
+    WHERE "type" IN ('IP_CIDR', 'IP_CIDR6', 'GEOIP') AND instr("policyGroup", ',') > 1
+      AND lower(trim(substr("policyGroup", instr("policyGroup", ',') + 1))) = 'no-resolve'`;
   await prisma.$executeRawUnsafe(`
     CREATE TABLE IF NOT EXISTS "UpstreamCache" (
       "id" TEXT NOT NULL PRIMARY KEY,
@@ -146,82 +200,42 @@ async function ensureSchema() {
   `);
   await prisma.$executeRawUnsafe(`CREATE UNIQUE INDEX IF NOT EXISTS "Profile_token_key" ON "Profile"("token")`);
   await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "Rule_profileId_enabled_priority_idx" ON "Rule"("profileId", "enabled", "priority")`);
+  await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "RemoteRuleset_profileId_idx" ON "RemoteRuleset"("profileId")`);
+  await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "Rule_remoteRulesetId_idx" ON "Rule"("remoteRulesetId")`);
   await prisma.$executeRawUnsafe(`CREATE UNIQUE INDEX IF NOT EXISTS "UpstreamCache_url_key" ON "UpstreamCache"("url")`);
 }
 
 async function main() {
   await ensureSchema();
 
-  let profile = await prisma.profile.findFirst({
-    where: { name: "主力配置", deletedAt: null },
-  });
-
-  if (!profile) {
-    profile = await prisma.profile.create({
-      data: {
-        name: "主力配置",
-        description: "默认 Profile，已预置手工维护规则，可直接添加机场订阅后生成。",
-        token: process.env.DEFAULT_PROFILE_TOKEN?.trim() || crypto.randomBytes(18).toString("base64url"),
-        defaultTarget: "clash",
-        upstreamConfigUrl: process.env.ACL4SSR_BASE_CONFIG_URL ?? DEFAULT_ACL4SSR_CONFIG_URL,
-      },
-    });
-  }
-
-  if (!profile.token) {
-    profile = await prisma.profile.update({
-      where: { id: profile.id },
-      data: { token: crypto.randomBytes(18).toString("base64url") },
-    });
-  }
-
-  const sourceCount = await prisma.profileSource.count({
-    where: { profileId: profile.id },
-  });
-  if (sourceCount === 0) {
-    await prisma.profileSource.create({
-      data: {
-        profileId: profile.id,
+  // 改名和软删除都不应触发重新初始化。
+  if (await prisma.profile.count()) return;
+  const parsed = importRulesFromText(DEFAULT_RULE_BLOCK, { mode: "PIN" });
+  await prisma.profile.create({
+    data: {
+      name: "主力配置",
+      description: "默认 Profile，已预置手工维护规则，可直接添加机场订阅后生成。",
+      token: process.env.DEFAULT_PROFILE_TOKEN?.trim() || crypto.randomBytes(18).toString("base64url"),
+      defaultTarget: "clash",
+      upstreamConfigUrl: process.env.ACL4SSR_BASE_CONFIG_URL ?? DEFAULT_ACL4SSR_CONFIG_URL,
+      sources: { create: {
         name: "示例机场订阅",
         type: "SUBSCRIPTION",
         value: "https://example.com/subscription-url",
         tag: "替换后启用",
         enabled: false,
-        sortOrder: 0,
         lastStatus: "等待替换为真实订阅 URL",
-      },
-    });
-  }
-
-  const ruleCount = await prisma.rule.count({
-    where: { profileId: profile.id, deletedAt: null },
-  });
-  if (ruleCount === 0) {
-    const parsed = importRulesFromText(DEFAULT_RULE_BLOCK, { mode: "PIN" });
-    await prisma.$transaction(
-      parsed.rules.map((rule, index) =>
-        prisma.rule.create({
-          data: {
-            profileId: profile.id,
-            category: rule.category,
-            type: toPrismaRuleEnum(rule.type),
-            value: rule.value,
-            policyGroup: rule.policyGroup,
-            mode: toPrismaMode(rule.mode),
-            enabled: true,
-            priority: index,
-            note: "seed: user maintained rule",
-          },
-        }),
-      ),
-    );
-  }
-
-  await prisma.auditLog.create({
-    data: {
-      action: "seed",
-      target: profile.id,
-      detail: "Ensured default profile, sample source, and user-maintained rules.",
+      } },
+      rules: { create: parsed.rules.map((rule, priority) => ({
+        category: rule.category,
+        type: toPrismaRuleEnum(rule.type),
+        value: rule.value,
+        policyGroup: rule.policyGroup,
+        noResolve: rule.noResolve ?? false,
+        mode: toPrismaMode(rule.mode),
+        priority,
+        note: "seed: user maintained rule",
+      })) },
     },
   });
 }

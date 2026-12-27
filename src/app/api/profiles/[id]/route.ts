@@ -12,6 +12,7 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
   const { id } = await context.params;
   if (body.subscriptionInfoSourceId) {
     const source = await prisma.profileSource.findFirst({
+      select: { id: true },
       where: {
         id: body.subscriptionInfoSourceId,
         profileId: id,

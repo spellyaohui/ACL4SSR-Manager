@@ -1,6 +1,7 @@
 import { apiError, apiOk, requireApiAuth } from "@/lib/api";
 import { prisma } from "@/lib/db";
 import { publicBaseUrl } from "@/lib/routes";
+import { convertSubscription, describeClash } from "@/lib/subscription";
 import { buildDynamicConfig, buildSubconverterRequest } from "@/lib/upstream";
 
 export async function GET(request: Request, context: { params: Promise<{ id: string }> }) {
@@ -11,24 +12,28 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
   if (!profile) return apiError("NOT_FOUND", "Profile not found", 404);
 
   const baseUrl = publicBaseUrl(request);
-  const config = await buildDynamicConfig(profile, baseUrl);
-  let subscriptionUrl = `${baseUrl}/sub/${profile.token}?target=${profile.defaultTarget}`;
+  const subscriptionUrl = `${baseUrl}/sub/${profile.token}?target=${encodeURIComponent(profile.defaultTarget)}`;
+  const clashUrl = new URL(subscriptionUrl);
+  clashUrl.searchParams.set("target", "clash");
+  let config = "";
   let subconverterUrl = "";
   let sourceItems: string[] = [];
+  let final: ReturnType<typeof describeClash> | null = null;
+  let previewError: string | undefined;
   try {
-    const requestUrl = new URL(request.url);
-    requestUrl.searchParams.set("target", profile.defaultTarget);
-    const built = await buildSubconverterRequest(profile, requestUrl, baseUrl);
+    const built = await buildSubconverterRequest(profile, clashUrl, true);
     sourceItems = built.sourceItems;
     subconverterUrl = built.url;
-  } catch {
-    subscriptionUrl += "&warning=no-enabled-sources";
+    const result = await convertSubscription(profile, clashUrl, built);
+    final = describeClash(result, built.rules);
+  } catch (error) {
+    previewError = error instanceof Error ? error.message : "Clash 预览失败";
   }
-
-  const rulePreview = config
-    .split(/\r?\n/)
-    .filter((line) => line.trim().startsWith("ruleset="))
-    .slice(0, 100);
-
-  return apiOk({ data: { config, subscriptionUrl, subconverterUrl, sourceItems, rulePreview } });
+  try {
+    config = await buildDynamicConfig(profile, baseUrl);
+  } catch {
+    previewError ??= "动态配置读取失败";
+  }
+  const rulePreview = final?.rules.slice(0, 100) ?? [];
+  return apiOk({ data: { config, subscriptionUrl, subconverterUrl, sourceItems, rulePreview, final, previewError } });
 }
