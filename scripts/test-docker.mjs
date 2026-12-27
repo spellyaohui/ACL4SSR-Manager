@@ -22,6 +22,7 @@ const config = [
 const subscription = ["Good", "Expired"].map(n =>
   "trojan://sample@proxy.example.org:443#" + n).join("\n");
 const fixture = {
+  "/structured": "[Proxy]\nTwo = ss, proxy.example.org, 442, encrypt-method=aes-128-gcm, password=test\nWaitExpired = ss, proxy.example.org, 441, encrypt-method=aes-128-gcm, password=test\n",
   "/base.ini": config,
   "/nodes": Buffer.from(subscription).toString("base64"),
   "/upstream.list": "DOMAIN-SUFFIX,example.org\n",
@@ -115,6 +116,17 @@ try {
   assert.equal(preview.final.origins[next.rules.indexOf("DOMAIN,remote.test,REJECT")], "远程同步");
   assert.equal(preview.final.origins.at(-1), "上游规则");
   assert.equal(docker("logs", vendor).split("\n").filter(l => l === "/nodes").length, 1);
+  const manual = await api(path + "/sources", "POST", {
+    name: "Manual", type: "SUBSCRIPTION", value: "http://fixture/structured", manualUpdate: true,
+  });
+  await api(path + "/sources/" + manual.id + "/refresh", "POST");
+  const filtered = await output();
+  assert.ok(filtered.proxies.some(p => p.name === "Two"));
+  assert.ok(!filtered.proxies.some(p => p.name === "WaitExpired"));
+  await api(path, "PATCH", { nodeExcludeRegex: "" });
+  const relaxed = await output();
+  assert.ok(relaxed.proxies.some(p => p.name === "WaitExpired"));
+  assert.equal(docker("logs", vendor).split("\n").filter(l => l === "/structured").length, 1);
   docker("stop", "-t", "1", converter);
   assert.equal((await output()).stale, "stale");
   await add("DOMAIN,another.test,DIRECT");

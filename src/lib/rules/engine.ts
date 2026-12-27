@@ -1,3 +1,5 @@
+import { isIP } from "node:net";
+
 import {
   type ClashRuleType,
   type ExpandedUpstreamRule,
@@ -71,6 +73,13 @@ function parseRuleFields(line: string, remoteGroup?: string) {
   if (terminal && remoteGroup !== undefined) throw new Error(`${type} 不支持远程同步`);
   const value = terminal ? "" : parts[1];
   if (!terminal && (!value || /^no-resolve$/i.test(value))) throw new Error("缺少规则值");
+  if (remoteGroup !== undefined && (type === "IP-CIDR" || type === "IP-CIDR6")) {
+    const cidr = /^([^/%]+)\/(0|[1-9]\d{0,2})$/.exec(value);
+    const ipv4 = type === "IP-CIDR";
+    if (!cidr || isIP(cidr[1]) !== (ipv4 ? 4 : 6) || Number(cidr[2]) > (ipv4 ? 32 : 128)) {
+      throw new Error(`${type} 地址或前缀长度不合法`);
+    }
+  }
   const groupIndex = terminal ? 1 : 2;
   const policyGroup = remoteGroup ?? parts[groupIndex];
   if (!policyGroup || /^no-resolve$/i.test(policyGroup)) throw new Error("缺少策略组");
@@ -128,7 +137,7 @@ export function parseRulesetLines(
 /**
  * 三层去重：
  * 1. 远程内部同 type+value 只留一条
- * 2. 与本地已有规则（排除本远程源）重复则跳过
+ * 2. 与本地同策略组生效规则（排除本远程源）重复则跳过
  * 3. 上游已同策略覆盖则跳过；异组冲突仍导入
  */
 export function dedupeRemoteRulesetRules(options: {
@@ -152,10 +161,12 @@ export function dedupeRemoteRulesetRules(options: {
     uniqueRemote.push(rule);
   }
 
+  const localKey = (rule: ManagedRule) => JSON.stringify([rule.policyGroup, ruleIdentityKey(rule)]);
   const localKeys = new Set(
     existingRules
-      .filter((rule) => !remoteRulesetId || rule.remoteRulesetId !== remoteRulesetId)
-      .map(ruleIdentityKey),
+      .filter(rule => rule.enabled && rule.mode !== "DIAGNOSE"
+        && (!remoteRulesetId || rule.remoteRulesetId !== remoteRulesetId))
+      .map(localKey),
   );
 
   const skippedLocal: ManagedRule[] = [];
@@ -165,7 +176,7 @@ export function dedupeRemoteRulesetRules(options: {
 
   const diagnose = createRuleDiagnoser(upstreamRules);
   for (const rule of uniqueRemote) {
-    if (localKeys.has(ruleIdentityKey(rule))) {
+    if (localKeys.has(localKey(rule))) {
       skippedLocal.push(rule);
       continue;
     }
@@ -328,10 +339,18 @@ export function createRuleDiagnoser(expandedRules: ExpandedUpstreamRule[]) {
   const children = new Map<string, number[]>();
   const keywords: number[] = [];
   const domains: number[] = [];
+  const ipv4: number[] = [];
+  const ipv6: number[] = [];
+  // 任意目标策略组只需查首条和首条不同组的候选规则。
+  function remember(indices: number[], i: number) {
+    if (!indices.length || (indices.length === 1 && ordered[indices[0]].group !== ordered[i].group)) indices.push(i);
+  }
   ordered.forEach((rule, i) => {
     const type = rule.type === "FINAL" ? "MATCH" : rule.type;
     const value = values[i];
     const key = `${type}|${value}`;
+    if (type === "IP-CIDR" || type === "GEOIP") remember(ipv4, i);
+    if (type === "IP-CIDR6" || type === "GEOIP") remember(ipv6, i);
     if (first.has(key)) return;
     first.set(key, i);
     if (type === "DOMAIN-KEYWORD") keywords.push(i);
@@ -339,10 +358,9 @@ export function createRuleDiagnoser(expandedRules: ExpandedUpstreamRule[]) {
     domains.push(i);
     for (const suffix of domainSuffixes(value)) {
       if (type === "DOMAIN-SUFFIX" && suffix === value) continue;
-      // 任意目标策略组只需查首条和首条不同组的子规则。
       const subset = children.get(suffix);
       if (!subset) children.set(suffix, [i]);
-      else if (subset.length === 1 && ordered[subset[0]].group !== rule.group) subset.push(i);
+      else remember(subset, i);
     }
   });
 
@@ -368,6 +386,9 @@ export function createRuleDiagnoser(expandedRules: ExpandedUpstreamRule[]) {
       }
     }
     const conflicts = (i: number) => i < match && ordered[i].group !== rule.policyGroup;
+    // 不展开地址段或 GEOIP 数据库，先前异组规则可能覆盖部分地址时保留远程规则。
+    if ((type === "IP-CIDR" || type === "GEOIP") && ipv4.some(conflicts)) uncertain = true;
+    if ((type === "IP-CIDR6" || type === "GEOIP") && ipv6.some(conflicts)) uncertain = true;
     if (type === "DOMAIN-SUFFIX") {
       match = children.get(value)?.find(conflicts) ?? match;
     } else if (type === "DOMAIN-KEYWORD") {

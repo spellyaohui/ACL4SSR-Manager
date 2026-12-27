@@ -22,7 +22,7 @@ export async function convertSubscription(profile: Profile, url: URL, built: Con
   try {
     body = await fetchTextWithTimeout(built.url, 30000);
     if (isEmptyNodeConverterOutput(body)) throw new Error("转换器未返回节点");
-    if (clash) clashProxies(body);
+    if (clash) clashProxies(body, cacheable);
   } catch {
     const saved = signature && await prisma.subscriptionSnapshot.findFirst({ where: { profileId, signature } });
     if (!saved) throw new Error(signature ? "转换失败，没有与当前设置匹配的成品缓存" : "订阅转换失败");
@@ -58,7 +58,8 @@ export function describeClash(result: Awaited<ReturnType<typeof convertSubscript
     positions.set(identity, matches);
   }
   for (const rule of managed) {
-    const parts = [rule.type, rule.value, rule.policyGroup, rule.noResolve ? "no-resolve" : ""];
+    const terminal = rule.type === "MATCH" || rule.type === "FINAL";
+    const parts = [rule.type, terminal ? "" : rule.value, rule.policyGroup, rule.noResolve ? "no-resolve" : ""];
     const index = positions.get(key(parts.filter(Boolean).join(",")))?.pop();
     if (index !== undefined) origins[index] = rule.remoteRulesetId ? "远程同步" : "本地自定义";
   }

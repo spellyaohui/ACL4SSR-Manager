@@ -16,8 +16,9 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
 
   try {
     const config = await getUpstreamConfig(profile);
-    const groups = [...new Set(parseRulesetRefs(config).map((ref) => ref.group).filter(Boolean))];
-    const merged = [...new Set([...groups, ...DEFAULT_POLICY_GROUPS])];
+    const groups = parseRulesetRefs(config).map(ref => ref.group);
+    const defined = [...config.matchAll(/^\s*custom_proxy_group=([^`\r\n]+)/gm)].map(m => m[1].trim());
+    const merged = [...new Set([...groups, ...defined, ...DEFAULT_POLICY_GROUPS].filter(Boolean))];
     return apiOk({ data: merged });
   } catch (error) {
     return apiOk({

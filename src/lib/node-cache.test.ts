@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { candidateBody, clashProxies, refreshDueSources, refreshForSubscription, refreshNodeCache, subscriptionPayload } from "./node-cache";
 import { prisma } from "./db";
 
-vi.mock("./db", () => ({ prisma: { profileSource: { updateMany: vi.fn(), findMany: vi.fn() } } }));
+vi.mock("./db", () => ({ prisma: { profileSource: { updateMany: vi.fn(), findMany: vi.fn(), findFirst: vi.fn() } } }));
 
 const source = { id: "source", value: "https://vendor.example/sub", manualUpdate: false,
   nodeVersion: null, nodeCachedAt: null, nodeAttemptAt: null, type: "SUBSCRIPTION" as const };
@@ -15,6 +15,8 @@ describe("subscription snapshots", () => {
     const encoded = Buffer.from(links).toString("base64");
     expect(subscriptionPayload(links)).toBe(encoded);
     expect(subscriptionPayload(encoded)).toBe(encoded);
+    const named = Buffer.from(links + "\n" + links + " Hong Kong 01").toString("base64");
+    expect(Buffer.from(subscriptionPayload(named), "base64").toString()).toBe(links + "\n" + links + "%20Hong%20Kong%2001");
     const body = subscriptionPayload(proxyYaml + "\nrules: [MATCH,DIRECT]");
     expect(clashProxies(body)).toHaveLength(1);
     expect(body).not.toContain("rules:");
@@ -44,6 +46,21 @@ describe("subscription snapshots", () => {
     }));
   });
 
+  it("keeps unfiltered structured nodes after validating a manual source with exclusions", async () => {
+    const fetcher = vi.fn(async (input: URL | string) => {
+      if (String(input) === source.value) return new Response('{"outbounds":[{}]}');
+      if (new URL(input).searchParams.has("exclude")) return new Response(proxyYaml);
+      return new Response(proxyYaml.replace("}]", "}, {name: Hidden, type: ss, server: second.test, port: 443}]"));
+    });
+    vi.stubGlobal("fetch", fetcher);
+    vi.mocked(prisma.profileSource.updateMany).mockResolvedValue({ count: 1 });
+    await refreshNodeCache({ ...source, manualUpdate: true }, "Hidden");
+    const saved = vi.mocked(prisma.profileSource.updateMany).mock.calls[0][0]!.data;
+    expect(saved.nodeCount).toBe(1);
+    expect(clashProxies(String(saved.nodeCache)).map(p => p.name)).toEqual(["sample", "Hidden"]);
+    expect(fetcher.mock.calls.filter(([url]) => String(url) === source.value)).toHaveLength(1);
+  });
+
   it.each(["locked", "invalid-conversion", "notice-node"])("leaves the last good snapshot intact on %s", async kind => {
     const fetcher = vi.fn().mockResolvedValueOnce(kind === "locked" ? new Response(null, { status: 403 }) : new Response(links))
       .mockResolvedValueOnce(new Response(kind === "notice-node" ? proxyYaml.replace("sample", "订阅已失效") : "proxies: []"));
@@ -60,6 +77,18 @@ describe("subscription snapshots", () => {
       type: "SUBSCRIPTION", enabled: true, manualUpdate: false, profile: { deletedAt: null },
       OR: [{ nodeAttemptAt: null }, { nodeAttemptAt: { lt: expect.any(Date) } }],
     } }));
+  });
+
+  it("rechecks eligibility before calling a queued source switched to manual", async () => {
+    const fetcher = vi.fn();
+    vi.stubGlobal("fetch", fetcher);
+    vi.mocked(prisma.profileSource.findMany).mockResolvedValue([source] as Awaited<ReturnType<typeof prisma.profileSource.findMany>>);
+    vi.mocked(prisma.profileSource.findFirst).mockResolvedValue(null);
+    await refreshDueSources();
+    expect(prisma.profileSource.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ id: source.id, enabled: true, manualUpdate: false, OR: expect.any(Array) }),
+    }));
+    expect(fetcher).not.toHaveBeenCalled();
   });
 
   it("skips manual, fresh and recently failed sources, without limiting explicit refresh", async () => {

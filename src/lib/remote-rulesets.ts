@@ -99,10 +99,14 @@ async function applyRules(remoteRuleset: RemoteRuleset): Promise<RemoteRulesetSy
   let removed = 0;
 
   const { updatedRemote, deduped } = await prisma.$transaction(async (tx) => {
-    const all = await tx.rule.findMany({ where: { profileId: profile.id, deletedAt: null } });
+    // 上游临时覆盖后恢复原记录，避免重建时丢失用户的停用状态、模式、备注和顺序。
+    const all = await tx.rule.findMany({
+      where: { profileId: profile.id, OR: [{ deletedAt: null }, { remoteRulesetId: remoteRuleset.id }] },
+      orderBy: [{ deletedAt: "desc" }, { updatedAt: "asc" }],
+    });
     const deduped = dedupeRemoteRulesetRules({
       remoteRules: parsed.rules,
-      existingRules: all.map(ruleRecordToManaged),
+      existingRules: all.filter(r => !r.deletedAt).map(ruleRecordToManaged),
       upstreamRules,
       remoteRulesetId: remoteRuleset.id,
     });
@@ -122,7 +126,7 @@ async function applyRules(remoteRuleset: RemoteRuleset): Promise<RemoteRulesetSy
       if (existing) {
         ownedByKey.delete(key);
         // Keep unchanged rule timestamps so the router can reuse its last good subscription.
-        if (existing.category === remoteRuleset.category && existing.policyGroup === remoteRuleset.policyGroup
+        if (!existing.deletedAt && existing.category === remoteRuleset.category && existing.policyGroup === remoteRuleset.policyGroup
           && existing.noResolve === rule.noResolve) continue;
         await tx.rule.update({
           where: { id: existing.id },
@@ -154,8 +158,8 @@ async function applyRules(remoteRuleset: RemoteRuleset): Promise<RemoteRulesetSy
     }
     if (additions.length) created = (await tx.rule.createMany({ data: additions })).count;
 
-    if (ownedByKey.size) {
-      const ids = Array.from(ownedByKey.values(), rule => rule.id);
+    const ids = [...ownedByKey.values()].filter(rule => !rule.deletedAt).map(rule => rule.id);
+    if (ids.length) {
       const result = await tx.rule.updateMany({ where: { id: { in: ids } }, data: { deletedAt: new Date() } });
       removed = result.count;
     }

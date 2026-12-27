@@ -182,6 +182,44 @@ describe("source payloads", () => {
 });
 
 describe("remote ruleset parse and dedupe", () => {
+  it.each([
+    ["IP-CIDR,192.0.2.0/25", "IP-CIDR,192.0.2.0/24"],
+    ["IP-CIDR6,2001:db8::/49", "IP-CIDR6,2001:db8::/48"],
+    ["GEOIP,CN", "IP-CIDR,192.0.2.0/24"],
+    ["IP-CIDR6,2001:db8::/48", "GEOIP,CN"],
+  ])("keeps %s from being shadowed by a later same-group %s", (earlier, target) => {
+    const refs = parseRulesetRefs("ruleset=OTHER,a\nruleset=AI,b\nruleset=OTHER,c");
+    const remoteRules = parseRulesetLines(target, { policyGroup: "AI" }).rules;
+    const same = expandRulesetContent(refs[1], target);
+    const check = (ref: typeof refs[number]) => dedupeRemoteRulesetRules({
+      remoteRules, existingRules: [], upstreamRules: [...same, ...expandRulesetContent(ref, earlier)],
+    });
+    expect(check(refs[0]).toApply).toEqual(remoteRules);
+    expect(check(refs[2]).skippedUpstream).toEqual(remoteRules);
+  });
+
+  it("only skips active same-group local rules that participate in output", () => {
+    const remoteRules = parseRulesetLines("DOMAIN,example.com", { policyGroup: "AI" }).rules;
+    const check = (changes: Partial<ManagedRule>) => dedupeRemoteRulesetRules({
+      remoteRules, existingRules: [{ ...remoteRules[0], ...changes }], upstreamRules: [],
+    });
+    expect(check({ enabled: false }).toApply).toEqual(remoteRules);
+    expect(check({ mode: "DIAGNOSE" }).toApply).toEqual(remoteRules);
+    expect(check({ policyGroup: "OTHER" }).toApply).toEqual(remoteRules);
+    expect(check({ mode: "FILTER" }).skippedLocal).toEqual(remoteRules);
+  });
+
+  it("validates remote CIDR address family and prefix bounds before synchronization", () => {
+    const valid = ["IP-CIDR,0.0.0.0/0", "IP-CIDR,192.0.2.1/32", "IP-CIDR6,::/0", "IP-CIDR6,2001:db8::1/128"];
+    const invalid = [
+      "IP-CIDR,300.1.2.3/24", "IP-CIDR,192.0.2.0/33", "IP-CIDR6,::/129", "IP-CIDR6,::/-1",
+      "IP-CIDR,::/24", "IP-CIDR6,192.0.2.0/24", "IP-CIDR,192.0.2.1", "IP-CIDR6,::/32/64",
+    ];
+    const result = parseRulesetLines([...valid, ...invalid].join("\n"), { policyGroup: "AI" });
+    expect(result.rules).toHaveLength(valid.length);
+    expect(result.errors.map(error => error.text)).toEqual(invalid);
+  });
+
   it("keeps broad rules when only a subset is covered or an earlier subset has a different group", () => {
     const refs = parseRulesetRefs("ruleset=AI,a\nruleset=OTHER,b\nruleset=AI,c");
     const upstreamRules = [

@@ -39,6 +39,20 @@ describe("Clash conversion and preview", () => {
     expect(JSON.stringify(preview)).not.toContain("proxy.test");
   });
 
+  it("does not overwrite complete YAML with a node list, but permits list=true", async () => {
+    vi.stubGlobal("fetch", async () => new Response(body.split("\nrules:")[0]));
+    await expect(convertSubscription(profile, url, built)).rejects.toThrow("成品缓存");
+    expect(prisma.subscriptionSnapshot.upsert).not.toHaveBeenCalled();
+    await expect(convertSubscription(profile, new URL(url.href + "&list=true"), built)).resolves.toMatchObject({ stale: false });
+  });
+
+  it("ignores old values on terminal rules when annotating the final YAML", () => {
+    const result = describeClash({ body, generatedAt: null, stale: false, clash: true }, [
+      { type: "FINAL", value: "old.test", policyGroup: "DIRECT", enabled: true, priority: 1, category: "demo", mode: "PIN" },
+    ]);
+    expect(result.origins.at(-1)).toBe("本地自定义");
+  });
+
   it("reuses only the corresponding snapshot on outage", async () => {
     vi.stubGlobal("fetch", async () => new Response(body));
     const initial = await convertSubscription(profile, url, built);

@@ -56,6 +56,29 @@ it("updates a changed no-resolve flag in place and appends new rules without res
   expect(rule.updateMany).not.toHaveBeenCalled();
 });
 
+it("restores the same record when temporary upstream coverage disappears", async () => {
+  mockRemote("DOMAIN,api.test");
+  vi.mocked(getExpandedUpstreamRules).mockResolvedValueOnce([
+    { type: "DOMAIN", value: "api.test", raw: "", group: "AI", index: 1, source: "temporary" },
+  ]).mockResolvedValueOnce([]);
+  const saved = { id: "owned", remoteRulesetId: "remote", type: "DOMAIN", value: "api.test",
+    noResolve: false, category: "AI", policyGroup: "AI", priority: 20, mode: "FILTER", enabled: false, note: "keep" };
+  const rule = {
+    findMany: vi.fn().mockResolvedValueOnce([saved]).mockResolvedValueOnce([{ ...saved, deletedAt: new Date() }]),
+    updateMany: vi.fn().mockResolvedValue({ count: 1 }), update: vi.fn(), createMany: vi.fn(),
+  };
+  vi.mocked(prisma.$transaction).mockImplementation(async run =>
+    run({ rule, remoteRuleset: { update: vi.fn() } } as unknown as Parameters<typeof run>[0]));
+  await expect(syncRemoteRuleset("remote")).resolves.toMatchObject({ removed: 1 });
+  await expect(syncRemoteRuleset("remote")).resolves.toMatchObject({ updated: 1, created: 0 });
+  expect(rule.findMany).toHaveBeenLastCalledWith(expect.objectContaining({
+    where: { profileId: "profile", OR: [{ deletedAt: null }, { remoteRulesetId: "remote" }] },
+  }));
+  expect(rule.update).toHaveBeenCalledWith({
+    where: { id: "owned" }, data: { category: "AI", policyGroup: "AI", noResolve: false, deletedAt: null },
+  });
+});
+
 it("checks due enabled rulesets and skips manual-only schedules", async () => {
   vi.useFakeTimers();
   try {

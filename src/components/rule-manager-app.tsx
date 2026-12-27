@@ -1671,7 +1671,9 @@ function RuleDrawer({
             </Field>
             <Field label="优先级"><input className={inputClass()} name="priority" type="number" defaultValue={initial.priority} /></Field>
           </div>
-          <Field label="规则值"><input className={inputClass()} name="value" defaultValue={initial.value} placeholder="chatgpt.com / lucky / 1.1.1.0/24" /></Field>
+          {type !== "FINAL" && type !== "MATCH" && (
+            <Field label="规则值"><input className={inputClass()} name="value" required defaultValue={initial.value} placeholder="chatgpt.com / lucky / 1.1.1.0/24" /></Field>
+          )}
           {supportsNoResolve && (
             <label className="flex items-center gap-2 text-sm">
               <input name="noResolve" type="checkbox" defaultChecked={initial.noResolve} />
