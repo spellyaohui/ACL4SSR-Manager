@@ -32,7 +32,7 @@ export async function GET(request: Request) {
           }
         : {}),
     },
-    orderBy: [{ priority: "asc" }, { createdAt: "asc" }],
+    orderBy: [{ priority: "asc" }, { createdAt: "asc" }, { id: "asc" }],
   });
   return apiOk({ data: rules });
 }
@@ -49,6 +49,7 @@ export async function POST(request: Request) {
       category: body.category,
       type: toPrismaRuleEnum(body.type),
       value: body.value,
+      noResolve: body.noResolve,
       policyGroup: body.policyGroup,
       mode: toPrismaMode(body.mode),
       enabled: body.enabled,

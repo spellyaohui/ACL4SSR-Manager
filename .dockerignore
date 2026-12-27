@@ -12,5 +12,7 @@ data
 *.db-journal
 *.log
 .git
+.codegraph
+Docs
 .gitignore
 README.md

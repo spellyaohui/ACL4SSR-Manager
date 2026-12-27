@@ -11,12 +11,29 @@
 - 自定义规则管理：支持 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`IP-CIDR6`、`PROCESS-NAME`、`GEOIP`、`FINAL`、`MATCH`。
 - 批量导入 Clash 规则块：可以识别 `#PT`、`#AI`、`#MCP` 这类分类注释。
 - 规则冲突诊断：规则页面会直接提示“异组冲突”“同策略重复”“未命中上游”等状态。
+- 远程规则集同步：可拉取外部无策略组 list（例如 Anthropic/Claude），合并到指定 ACL4SSR 策略组（默认 `💬 Ai平台`），写入本地规则后继续用冲突诊断与置顶/过滤处理；同步时自动去重。
 - 动态订阅转换：保留 subconverter 的 URL 订阅转换方式，本平台只负责动态生成配置和过滤版 ruleset；内置 subconverter 使用支持 AnyTLS/Hysteria2 等协议的社区分支。
 - 节点过滤：可在设置页或订阅源页填写节点排除正则，例如 `官网|到期时间|剩余流量`，生成时会写入动态配置并传给 subconverter。
 - 流量/到期来源指定：可指定某个机场订阅 URL 作为最终订阅响应头 `subscription-userinfo` 的来源。
 - Docker Compose 部署：`rule-manager` 对外提供 Web 和订阅地址，`subconverter` 只在内部 Docker 网络访问。
 
+在「设置 → 远程规则集」可为每一项选择仅手动、每 6 / 12 / 24 小时或每 7 天同步。新建和已有规则集默认每 24 小时更新。服务启动后及运行期间每约 15 分钟检查到期项，从上次尝试同步起计时。停用时暂停，手动同步随时可用（需启用）。拉取或解析失败会保留上次的规则，并在列表显示失败原因。
+
+## 机场节点更新和断网回退
+
+在「订阅源」添加机场 URL。需要临时放行的机场勾选「机场仅手动更新」，保存后先在机场网站打开更新开关，再点该机场的「获取节点」。看到节点数和缓存时间后可以关闭开关。路由器更新、后台定时任务和「刷新用量」都会跳过对该手动源的外部请求。
+
+普通机场默认自动更新。首次订阅等待节点校验，成功后 1 小时内复用缓存。缓存到期后的首次请求先使用原节点，同时后台刷新，新节点下次请求生效。失败后 15 分钟内不自动重试。点击「获取节点」可立即重试。后台每 15 分钟检查一次，距上次尝试满 24 小时的自动源会补刷。「刷新用量」只查自动机场的元信息，页面顶部「刷新」重读后台数据。
+
+机场拒绝访问、超时、返回登录页、空列表，或转换失败时，该机场继续使用上次成功的缓存。首次获取失败的源会跳过，其他可用源继续输出。所有源均无可用数据时，订阅接口返回错误。标准 Clash/ClashR 请求还保留最近一次成功生成的完整配置；相同目标和本地配置下转换失败可直接回退。附带其他转换参数的请求仍有逐机场节点缓存。缓存仅保存节点配置，机场实际撤销节点凭据后需重新获取。
+
+旧数据库随容器启动补列，已有机场默认为自动更新。替换源地址或类型会清除该源旧缓存。Compose 内部回访使用 `SUBCONVERTER_CALLBACK_URL=http://rule-manager:3000`；自定义部署请填写转换器能直接访问的管理服务地址。节点缓存与订阅凭据一同位于数据卷，备份时请保护该卷。
+
 ## 规则处理模式
+
+普通规则按优先级数字从小到大排列，相同优先级按创建时间、ID 排序。仅合并相邻的相同策略组，批量导入追加到现有规则之后。自定义 `MATCH` 和 `FINAL` 独立放在普通自定义规则之后、上游规则之前，会提前结束匹配，请谨慎启用。
+
+编辑和导入支持 `IP-CIDR`、`IP-CIDR6`、`GEOIP` 的 `no-resolve` 标志，例如 `IP-CIDR,192.0.2.0/24,DIRECT,no-resolve`。升级时自动修复历史导入时误并入策略组名的标志。
 
 ### 置顶覆盖
 
@@ -38,7 +55,9 @@ Clash/Mihomo 是从上往下匹配，命中第一条就停止，所以你的规�
 
 ## 冲突诊断怎么看
 
-规则页面的“冲突”列会显示上游首个命中的规则来源。
+规则列表先显示，冲突诊断异步加载。诊断会比较域名、后缀和关键词的覆盖范围。仅匹配到部分同组子域不算完整覆盖，远程同步会保留无法确认完整覆盖的规则。
+
+在「生成预览」点击同名按钮，可查看转换后的 Clash 规则、节点数、生成时间及成品缓存回退状态。输入完整域名可在全部规则中查询第一条匹配及后续候选，来源按最终规则与已启用规则比对标注。进程、IP、地理位置等依赖运行时上下文，实际出口还取决于客户端覆写和策略组选择。预览与客户端请求使用相同的节点更新策略。
 
 例如：
 
@@ -85,6 +104,7 @@ ADMIN_PASSWORD=你的管理密码
 AUTH_SECRET=至少16位随机字符串
 DATABASE_URL=file:/data/app.db
 SUBCONVERTER_URL=http://subconverter:25500
+SUBCONVERTER_CALLBACK_URL=http://rule-manager:3000
 ACL4SSR_BASE_CONFIG_URL=https://raw.githubusercontent.com/ACL4SSR/ACL4SSR/master/Clash/config/ACL4SSR_Online_Full_Google.ini
 DEFAULT_PROFILE_TOKEN=
 ```
@@ -93,7 +113,7 @@ DEFAULT_PROFILE_TOKEN=
 
 - `ADMIN_PASSWORD` 是 Web 登录密码。
 - `APP_BASE_URL` 会影响订阅地址和过滤版 ruleset 地址，部署到服务器后建议改成公网可访问地址。
-- `DEFAULT_PROFILE_TOKEN` 留空会自动随机生成；如果想固定订阅 token，可以手动填写。
+- `DEFAULT_PROFILE_TOKEN` 仅在首次初始化空库时使用，留空会自动生成。改名或删除默认配置后，重启不会重新创建。
 
 ### 2. 启动服务
 
@@ -196,6 +216,7 @@ services:
       AUTH_SECRET: ${AUTH_SECRET:-replace-with-a-random-string-at-least-16-chars}
       DATABASE_URL: ${DATABASE_URL:-file:/data/app.db}
       SUBCONVERTER_URL: ${SUBCONVERTER_URL:-http://subconverter:25500}
+      SUBCONVERTER_CALLBACK_URL: ${SUBCONVERTER_CALLBACK_URL:-http://rule-manager:3000}
       ACL4SSR_BASE_CONFIG_URL: ${ACL4SSR_BASE_CONFIG_URL:-https://raw.githubusercontent.com/ACL4SSR/ACL4SSR/master/Clash/config/ACL4SSR_Online_Full_Google.ini}
       DEFAULT_PROFILE_TOKEN: ${DEFAULT_PROFILE_TOKEN:-}
     volumes:
@@ -231,7 +252,8 @@ SQLite 数据库、上游缓存和日志目录都挂载在 Docker volume `data` 
 安装依赖：
 
 ```bash
-npm install
+npm ci
+npx prisma generate
 ```
 
 初始化本地数据库：
@@ -254,17 +276,25 @@ npm run typecheck
 npm run lint
 npm test
 npm run build
+npm run build:seed
+```
+
+本地 Docker 集成测试使用临时容器及模拟订阅，结束后自动清理测试容器和网络。需先安装依赖并启动 Docker。
+
+```bash
+docker build -t acl4ssr-local:review .
+node scripts/test-docker.mjs
 ```
 
 ## 转换流程
 
 1. 客户端请求 `/sub/:profileToken?target=clash`。
 2. 平台读取当前 Profile、启用的订阅源、自定义规则和规则模式。
-3. 启用订阅源按排序拼成 `source1|source2|source3`，先由 `/nodes/:profileToken` 调用 subconverter 转成 `mixed` 纯节点源，避免机场 Clash 订阅自带规则覆盖 ACL4SSR 规则；若 `mixed` 无输出（如 AnyTLS 订阅），则回退为直接拉取并解码原始订阅节点链接。
+3. 机场订阅按源校验并单独缓存，Clash 订阅仅保留节点。直链或批量节点与各机场的缓存地址按排序合并。
 4. 平台生成动态外部配置 `/config/:profileToken.ini`：
-   - 手工规则按策略组生成 `/custom-rulesets/:profileToken/:rulesetName.list`，并排在上游规则之前。
+   - 相邻同组规则生成 `/custom-rulesets/:profileToken/:rulesetName.list?part=…&v=…`，原无参数地址仍返回该组完整内容。
    - `过滤上游` 规则会把对应上游 ruleset URL 替换成本平台的过滤版地址。
-5. 平台调用内部 `SUBCONVERTER_URL/sub?...`，其中 `url=` 指向本平台 `/nodes/:profileToken`，`config=` 指向本平台 `/config/:profileToken.ini`。
+5. 平台调用内部 `SUBCONVERTER_URL/sub?...`，其中 `url=` 传入合并后的源，`config=` 指向带版本的动态配置。修改规则即可更新配置，无需重新获取机场节点。
 6. 返回最终 Clash/Mihomo YAML。
 
 上游 ACL4SSR ruleset 会缓存，但每次订阅请求都会读取数据库里的最新自定义规则和订阅源。
@@ -281,7 +311,7 @@ npm run build
 
 ### 多机场订阅怎么合并？
 
-在“订阅源”页面添加多个机场订阅 URL，启用后按排序合并。平台会用 `|` 拼接后先转成 `mixed` 纯节点源，再进入最终配置生成。
+在“订阅源”页面添加多个机场订阅 URL，启用后按排序合并。手动更新的源需要先点一次「获取节点」。
 
 ### 能显示机场流量和到期时间吗？
 
@@ -308,3 +338,15 @@ exclude_remarks=官网|到期时间|剩余流量|距离下次重置剩余|永久
 ```
 
 subconverter 会过滤节点名称中命中这些关键词的节点。修改过滤词后，客户端需要重新更新订阅。
+
+### 怎么把 Claude / Anthropic 远程规则合并进 AI 策略组？
+
+在「设置 → 远程规则集」添加远程 URL（默认可用 [xiaolai/anthropic-claude-surge-rules-set](https://github.com/xiaolai/anthropic-claude-surge-rules-set) 的 `anthropic.list`），选择目标策略组（如 `💬 Ai平台`）和分类（如 `AI`），然后点「同步」。
+
+同步时会：
+
+1. 拉取远程无策略组规则并补上目标策略组
+2. 自动去掉远程内部重复、本地已有重复、上游同策略已覆盖的规则
+3. 异组冲突的规则仍会导入，可在「规则」页改成「置顶覆盖」或「过滤上游」
+
+再次同步会更新远程变更，并保留你改过的模式与启用状态。

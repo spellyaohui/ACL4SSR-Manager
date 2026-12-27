@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 
 import { apiError, apiOk, parseJson, requireApiAuth } from "@/lib/api";
 import { prisma } from "@/lib/db";
-import { diagnoseRule, importRulesFromText } from "@/lib/rules/engine";
+import { createRuleDiagnoser, importRulesFromText } from "@/lib/rules/engine";
 import type { ManagedRule } from "@/lib/rules/types";
 import { RuleDiagnoseSchema } from "@/lib/schemas";
 import { getExpandedUpstreamRules, getRulesForProfile } from "@/lib/upstream";
@@ -29,12 +29,15 @@ export async function POST(request: Request) {
     });
   }
   if (body.text) {
-    rules.push(...importRulesFromText(body.text).rules);
+    const parsed = importRulesFromText(body.text);
+    const error = parsed.errors[0];
+    if (error) return apiError("VALIDATION_ERROR", `第 ${error.line} 行：${error.message}`, 422);
+    rules.push(...parsed.rules);
   }
   if (!rules.length) {
     rules.push(...await getRulesForProfile(profile.id));
   }
 
   const upstream = await getExpandedUpstreamRules(profile);
-  return apiOk({ data: rules.map((rule) => diagnoseRule(rule, upstream)) });
+  return apiOk({ data: rules.map(createRuleDiagnoser(upstream)) });
 }

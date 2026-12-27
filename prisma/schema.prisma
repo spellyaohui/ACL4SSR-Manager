@@ -8,19 +8,21 @@ datasource db {
 }
 
 model Profile {
-  id                String          @id @default(cuid())
-  name              String
-  description       String?
-  token             String          @unique
-  defaultTarget     String          @default("clash")
-  upstreamConfigUrl String
-  nodeExcludeRegex  String?
+  id                       String          @id @default(cuid())
+  name                     String
+  description              String?
+  token                    String          @unique
+  defaultTarget            String          @default("clash")
+  upstreamConfigUrl        String
+  nodeExcludeRegex         String?
   subscriptionInfoSourceId String?
-  createdAt         DateTime        @default(now())
-  updatedAt         DateTime        @updatedAt
-  deletedAt         DateTime?
-  sources           ProfileSource[]
-  rules             Rule[]
+  createdAt                DateTime        @default(now())
+  updatedAt                DateTime        @updatedAt
+  deletedAt                DateTime?
+  subscriptionSnapshot     SubscriptionSnapshot?
+  sources                  ProfileSource[]
+  rules                    Rule[]
+  remoteRulesets           RemoteRuleset[]
 }
 
 model ProfileSource {
@@ -33,29 +35,67 @@ model ProfileSource {
   tag           String?
   enabled       Boolean    @default(true)
   sortOrder     Int        @default(0)
+  manualUpdate  Boolean   @default(false)
+  nodeCache     String?
+  nodeVersion   String?
+  nodeCount     Int       @default(0)
+  nodeCachedAt  DateTime?
+  nodeAttemptAt DateTime?
+  nodeError     String?
   lastStatus    String?
   lastCheckedAt DateTime?
   createdAt     DateTime   @default(now())
   updatedAt     DateTime   @updatedAt
 }
 
+model SubscriptionSnapshot {
+  profileId String @id
+  profile   Profile @relation(fields: [profileId], references: [id], onDelete: Cascade)
+  signature String
+  body      String
+  generatedAt DateTime?
+}
+
+model RemoteRuleset {
+  id           String    @id @default(cuid())
+  profileId    String
+  profile      Profile   @relation(fields: [profileId], references: [id], onDelete: Cascade)
+  name         String
+  url          String
+  policyGroup  String
+  category     String    @default("AI")
+  enabled      Boolean   @default(true)
+  syncIntervalHours Int @default(24)
+  lastSyncedAt DateTime?
+  lastStatus   String?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+  rules        Rule[]
+
+  @@index([profileId])
+}
+
 model Rule {
-  id          String   @id @default(cuid())
-  profileId   String
-  profile     Profile  @relation(fields: [profileId], references: [id], onDelete: Cascade)
-  category    String   @default("General")
-  type        RuleType
-  value       String
-  policyGroup String
-  mode        RuleMode @default(PIN)
-  enabled     Boolean  @default(true)
-  priority    Int      @default(0)
-  note        String?
-  deletedAt   DateTime?
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  id              String         @id @default(cuid())
+  profileId       String
+  profile         Profile        @relation(fields: [profileId], references: [id], onDelete: Cascade)
+  remoteRulesetId String?
+  remoteRuleset   RemoteRuleset? @relation(fields: [remoteRulesetId], references: [id], onDelete: SetNull)
+  category        String         @default("General")
+  type            RuleType
+  value           String
+  policyGroup     String
+  noResolve       Boolean        @default(false)
+  mode            RuleMode       @default(PIN)
+  enabled         Boolean        @default(true)
+  priority        Int            @default(0)
+  note            String?
+  deletedAt       DateTime?
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
 
   @@index([profileId, enabled, priority])
+  @@index([remoteRulesetId])
 }
 
 model UpstreamCache {

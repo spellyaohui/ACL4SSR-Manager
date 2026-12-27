@@ -20,6 +20,14 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { DEFAULT_POLICY_GROUPS, REMOTE_SYNC_HOURS } from "@/lib/constants";
+import { RULE_TYPES } from "@/lib/rules/types";
+import { matchDomainRules } from "./preview";
+
+const syncOptions = REMOTE_SYNC_HOURS.map(hours => (
+  <option key={hours} value={hours}>{hours === 0 ? "仅手动" : hours === 168 ? "每 7 天" : `每 ${hours} 小时`}</option>
+));
+
 type Profile = {
   id: string;
   name: string;
@@ -42,6 +50,10 @@ type Source = {
   sortOrder: number;
   lastStatus: string | null;
   lastCheckedAt: string | null;
+  manualUpdate: boolean;
+  nodeCount: number;
+  nodeCachedAt: string | null;
+  nodeError: string | null;
 };
 
 type Rule = {
@@ -50,10 +62,48 @@ type Rule = {
   type: string;
   value: string;
   policyGroup: string;
+  noResolve: boolean;
   mode: "PIN" | "FILTER" | "DIAGNOSE";
   enabled: boolean;
   priority: number;
   note: string | null;
+  remoteRulesetId: string | null;
+};
+
+type Preview = {
+  config: string;
+  subscriptionUrl: string;
+  subconverterUrl: string;
+  rulePreview: string[];
+  sourceItems: string[];
+  final: {
+    ruleCount: number;
+    nodeCount: number;
+    generatedAt: string;
+    stale: boolean;
+    rules: string[];
+    origins: string[];
+  } | null;
+  previewError?: string;
+};
+
+type RemoteRuleset = {
+  id: string;
+  name: string;
+  url: string;
+  policyGroup: string;
+  category: string;
+  enabled: boolean;
+  syncIntervalHours: number;
+  lastSyncedAt: string | null;
+  lastStatus: string | null;
+};
+
+type RemoteRulesetDefaults = {
+  name: string;
+  url: string;
+  policyGroup: string;
+  category: string;
 };
 
 type Diagnosis = {
@@ -83,34 +133,7 @@ const navItems = [
   { id: "settings", label: "设置", icon: Settings },
 ] as const;
 
-const ruleTypes = [
-  "DOMAIN",
-  "DOMAIN-SUFFIX",
-  "DOMAIN-KEYWORD",
-  "IP-CIDR",
-  "IP-CIDR6",
-  "PROCESS-NAME",
-  "GEOIP",
-  "FINAL",
-  "MATCH",
-];
-
-const policyGroups = [
-  "🚀 节点选择",
-  "🚀 手动切换",
-  "♻️ 自动选择",
-  "🎯 全球直连",
-  "💬 Ai平台",
-  "🇭🇰 香港节点",
-  "🇨🇳 台湾节点",
-  "🇸🇬 狮城节点",
-  "🇯🇵 日本节点",
-  "🇺🇲 美国节点",
-  "🇰🇷 韩国节点",
-  "🛑 广告拦截",
-  "🍃 应用净化",
-  "🐟 漏网之鱼",
-];
+const policyGroups = [...DEFAULT_POLICY_GROUPS, "DIRECT", "REJECT"];
 
 const ruleModes = [
   { value: "PIN", label: "置顶覆盖" },
@@ -165,6 +188,7 @@ function formatExpire(value: number | null | undefined): string {
 
 async function api<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, {
+    cache: "no-store",
     ...init,
     headers: {
       "Content-Type": "application/json",
@@ -273,12 +297,81 @@ function LoginView({ onLogin }: { onLogin: () => void }) {
   );
 }
 
+type TabId = (typeof navItems)[number]["id"];
+
 export function RuleManagerApp() {
   const [authenticated, setAuthenticated] = useState<boolean | null>(null);
   const [dark, setDark] = useState(false);
-  const [activeTab, setActiveTab] = useState<(typeof navItems)[number]["id"]>("dashboard");
+  const [activeTab, setActiveTab] = useState<TabId>("dashboard");
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [selectedProfileId, setSelectedProfileId] = useState("");
+  const profileRequest = useRef(0);
+  const loadProfiles = useCallback(async () => {
+    const sequence = ++profileRequest.current;
+    const data = await api<{ data: Profile[] }>("/api/profiles");
+    if (sequence !== profileRequest.current) return;
+    setProfiles(data.data);
+    setSelectedProfileId((current) => data.data.some(p => p.id === current) ? current : data.data[0]?.id || "");
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle("dark", dark);
+  }, [dark]);
+
+  useEffect(() => {
+    api<{ authenticated: boolean }>("/api/auth/me")
+      .then((data) => setAuthenticated(data.authenticated))
+      .catch(() => setAuthenticated(false));
+  }, []);
+
+  useEffect(() => {
+    if (authenticated) void loadProfiles();
+  }, [authenticated, loadProfiles]);
+
+  async function logout() {
+    await api("/api/auth/logout", { method: "POST" });
+    ++profileRequest.current;
+    setAuthenticated(false);
+    setSelectedProfileId("");
+    setProfiles([]);
+  }
+
+  if (authenticated === null) {
+    return <main className="grid min-h-screen place-items-center bg-background text-sm text-muted-foreground">加载中...</main>;
+  }
+  if (!authenticated) {
+    return <LoginView onLogin={() => setAuthenticated(true)} />;
+  }
+
+  return (
+    <ProfileWorkspace
+      key={selectedProfileId}
+      profiles={profiles}
+      selectedProfileId={selectedProfileId}
+      setSelectedProfileId={setSelectedProfileId}
+      loadProfiles={loadProfiles}
+      activeTab={activeTab}
+      setActiveTab={setActiveTab}
+      dark={dark}
+      toggleDark={() => setDark(value => !value)}
+      logout={logout}
+    />
+  );
+}
+
+function ProfileWorkspace({
+  profiles, selectedProfileId, setSelectedProfileId, loadProfiles, activeTab, setActiveTab, dark, toggleDark, logout,
+}: {
+  profiles: Profile[];
+  selectedProfileId: string;
+  setSelectedProfileId: (id: string) => void;
+  loadProfiles: () => Promise<void>;
+  activeTab: TabId;
+  setActiveTab: (id: TabId) => void;
+  dark: boolean;
+  toggleDark: () => void;
+  logout: () => Promise<void>;
+}) {
   const [sources, setSources] = useState<Source[]>([]);
   const [rules, setRules] = useState<Rule[]>([]);
   const [search, setSearch] = useState("");
@@ -289,7 +382,16 @@ export function RuleManagerApp() {
   const [ruleDiagnostics, setRuleDiagnostics] = useState<Record<string, Diagnosis>>({});
   const [ruleDiagnosticsLoading, setRuleDiagnosticsLoading] = useState(false);
   const [ruleDiagnosticsError, setRuleDiagnosticsError] = useState("");
-  const [preview, setPreview] = useState<{ config: string; subscriptionUrl: string; subconverterUrl: string; rulePreview: string[]; sourceItems: string[] } | null>(null);
+  const [preview, setPreview] = useState<Preview | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [remoteRulesets, setRemoteRulesets] = useState<RemoteRuleset[]>([]);
+  const [remoteRulesetDefaults, setRemoteRulesetDefaults] = useState<RemoteRulesetDefaults | null>(null);
+  const [upstreamGroups, setUpstreamGroups] = useState<string[]>([]);
+  const policyGroupOptions = useMemo(
+    () => [...new Set([...policyGroups, ...upstreamGroups, ...rules.map(rule => rule.policyGroup)])],
+    [upstreamGroups, rules],
+  );
+  const [remoteSyncingId, setRemoteSyncingId] = useState("");
   const statusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const showStatus = useCallback((message: string) => {
@@ -312,52 +414,77 @@ export function RuleManagerApp() {
     );
   }, [rules, search]);
 
-  const loadProfiles = useCallback(async () => {
-    const data = await api<{ data: Profile[] }>("/api/profiles");
-    setProfiles(data.data);
-    setSelectedProfileId((current) => current || data.data[0]?.id || "");
-  }, []);
+  const sourceRequest = useRef(0);
+  const rulesRequest = useRef(0);
+  const diagnosisRequest = useRef(0);
+  const remoteRequest = useRef(0);
+  const previewRequest = useRef(0);
+  const [refreshing, setRefreshing] = useState(false);
+  const [savingSource, setSavingSource] = useState(false);
+  const [updatingSources, setUpdatingSources] = useState<string[]>([]);
+
+  function invalidatePreview() {
+    ++previewRequest.current;
+    setPreview(null);
+    setPreviewLoading(false);
+  }
 
   const loadSources = useCallback(async (profileId = selectedProfileId, refresh = false) => {
     if (!profileId) return;
+    const sequence = ++sourceRequest.current;
     const data = await api<{ data: Source[] }>(`/api/profiles/${profileId}/sources${refresh ? "?refresh=1" : ""}`);
-    setSources(data.data);
+    if (sequence === sourceRequest.current) setSources(data.data);
   }, [selectedProfileId]);
 
   const loadRuleDiagnostics = useCallback(async (profileId = selectedProfileId) => {
     if (!profileId) return;
+    const sequence = ++diagnosisRequest.current;
     setRuleDiagnosticsLoading(true);
     setRuleDiagnosticsError("");
+    setRuleDiagnostics({});
     try {
       const data = await api<{ data: Diagnosis[] }>("/api/rules/diagnose", {
         method: "POST",
         body: JSON.stringify({ profileId }),
       });
+      if (sequence !== diagnosisRequest.current) return;
       setRuleDiagnostics(Object.fromEntries(
         data.data
           .filter((item) => item.rule.id)
           .map((item) => [item.rule.id as string, item]),
       ));
     } catch (error) {
-      setRuleDiagnostics({});
+      if (sequence !== diagnosisRequest.current) return;
       setRuleDiagnosticsError(error instanceof Error ? error.message : "规则诊断失败");
     } finally {
-      setRuleDiagnosticsLoading(false);
+      if (sequence === diagnosisRequest.current) setRuleDiagnosticsLoading(false);
     }
   }, [selectedProfileId]);
 
-  const loadRules = useCallback(async (profileId = selectedProfileId) => {
-    if (!profileId) return;
-    const [data] = await Promise.all([
-      api<{ data: Rule[] }>(`/api/rules?profileId=${profileId}`),
-      loadRuleDiagnostics(profileId),
-    ]);
+  const loadRules = useCallback(async () => {
+    if (!selectedProfileId) return;
+    const sequence = ++rulesRequest.current;
+    const data = await api<{ data: Rule[] }>(`/api/rules?profileId=${selectedProfileId}`);
+    if (sequence !== rulesRequest.current) return;
     setRules(data.data);
+    const existing = new Set(data.data.map(rule => rule.id));
+    setSelectedRuleIds(ids => ids.filter(id => existing.has(id)));
+    void loadRuleDiagnostics();
   }, [selectedProfileId, loadRuleDiagnostics]);
 
-  useEffect(() => {
-    document.documentElement.classList.toggle("dark", dark);
-  }, [dark]);
+  function refreshAfterRuleChange() {
+    invalidatePreview();
+    return loadRules();
+  }
+
+  const loadRemoteRulesets = useCallback(async (profileId = selectedProfileId) => {
+    if (!profileId) return;
+    const sequence = ++remoteRequest.current;
+    const remoteData = await api<{ data: RemoteRuleset[]; defaults: RemoteRulesetDefaults }>(`/api/profiles/${profileId}/remote-rulesets`);
+    if (sequence !== remoteRequest.current) return;
+    setRemoteRulesets(remoteData.data);
+    setRemoteRulesetDefaults(remoteData.defaults);
+  }, [selectedProfileId]);
 
   useEffect(() => () => {
     if (statusTimerRef.current) {
@@ -366,30 +493,25 @@ export function RuleManagerApp() {
   }, []);
 
   useEffect(() => {
-    api<{ authenticated: boolean }>("/api/auth/me")
-      .then((data) => setAuthenticated(data.authenticated))
-      .catch(() => setAuthenticated(false));
-  }, []);
-
-  useEffect(() => {
-    if (authenticated) void loadProfiles();
-  }, [authenticated, loadProfiles]);
-
-  useEffect(() => {
     if (selectedProfileId) {
-      void loadSources(selectedProfileId);
-      void loadRules(selectedProfileId);
-      setPreview(null);
-      setRuleDiagnostics({});
-      setRuleDiagnosticsError("");
-      setEditingSource(null);
-      setSelectedRuleIds([]);
+      void Promise.all([loadSources(), loadRules(), loadRemoteRulesets()])
+        .catch(error => showStatus(`加载失败：${error instanceof Error ? error.message : "请求失败"}`));
     }
-  }, [selectedProfileId, loadSources, loadRules]);
+  }, [selectedProfileId, loadSources, loadRules, loadRemoteRulesets, showStatus]);
+
+  useEffect(() => {
+    if (!selectedProfileId) return;
+    const controller = new AbortController();
+    api<{ data: string[] }>(`/api/profiles/${selectedProfileId}/policy-groups`, { signal: controller.signal })
+      .then(({ data }) => setUpstreamGroups(data))
+      .catch(() => { if (!controller.signal.aborted) showStatus("上游策略组读取失败，已保留本地策略组"); });
+    return () => controller.abort();
+  }, [selectedProfileId, selectedProfile?.upstreamConfigUrl, showStatus]);
 
   async function createProfile(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const form = new FormData(event.currentTarget);
+    const formElement = event.currentTarget;
+    const form = new FormData(formElement);
     await api("/api/profiles", {
       method: "POST",
       body: JSON.stringify({
@@ -398,7 +520,7 @@ export function RuleManagerApp() {
         defaultTarget: form.get("defaultTarget") || "clash",
       }),
     });
-    event.currentTarget.reset();
+    formElement.reset();
     showStatus("Profile 已创建");
     await loadProfiles();
   }
@@ -406,8 +528,11 @@ export function RuleManagerApp() {
   async function createOrUpdateSource(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!selectedProfileId) return;
-    const form = new FormData(event.currentTarget);
+    const formElement = event.currentTarget;
+    const form = new FormData(formElement);
     const sourceType = String(form.get("type") || "SUBSCRIPTION");
+    if (savingSource) return;
+    setSavingSource(true);
     const isEditing = Boolean(editingSource);
     const sourceName = String(form.get("name") || editingSource?.name || "订阅源");
     try {
@@ -416,13 +541,14 @@ export function RuleManagerApp() {
         body: JSON.stringify({
           name: form.get("name"),
           type: sourceType,
+          manualUpdate: sourceType === "SUBSCRIPTION" && form.get("manualUpdate") === "on",
           value: form.get("value"),
           tag: form.get("tag") || null,
           sortOrder: Number(form.get("sortOrder") || sources.length),
           enabled: form.get("enabled") === "on",
         }),
       });
-      event.currentTarget.reset();
+      formElement.reset();
       setSources((current) => {
         if (isEditing) {
           return current.map((source) => source.id === data.data.id ? data.data : source);
@@ -430,14 +556,16 @@ export function RuleManagerApp() {
         return [...current, data.data].sort((a, b) => a.sortOrder - b.sortOrder);
       });
       setEditingSource(null);
-      setPreview(null);
+      invalidatePreview();
       showStatus(isEditing ? `订阅源「${sourceName}」已保存` : `订阅源「${sourceName}」已添加`);
       await Promise.all([
-        loadSources(selectedProfileId, sourceType === "SUBSCRIPTION"),
+        loadSources(selectedProfileId),
         loadProfiles(),
       ]);
     } catch (error) {
-      showStatus(`订阅源保存失败：${error instanceof Error ? error.message : "未知错误"}`);
+      showStatus(`订阅源操作失败：${error instanceof Error ? error.message : "未知错误"}`);
+    } finally {
+      setSavingSource(false);
     }
   }
 
@@ -452,7 +580,7 @@ export function RuleManagerApp() {
         body: JSON.stringify({ enabled: nextEnabled }),
       });
       setSources((current) => current.map((item) => item.id === source.id ? data.data : item));
-      setPreview(null);
+      invalidatePreview();
       showStatus(nextEnabled ? `已启用订阅源「${source.name}」` : `已停用订阅源「${source.name}」`);
       await loadProfiles();
     } catch (error) {
@@ -469,12 +597,42 @@ export function RuleManagerApp() {
     if (editingSource?.id === source.id) setEditingSource(null);
     try {
       await api(`/api/profiles/${selectedProfileId}/sources/${source.id}`, { method: "DELETE" });
-      setPreview(null);
+      invalidatePreview();
       showStatus(`订阅源「${source.name}」已删除`);
       await Promise.all([loadSources(selectedProfileId), loadProfiles()]);
     } catch (error) {
       await loadSources(selectedProfileId);
       showStatus(`删除失败：${error instanceof Error ? error.message : "未知错误"}`);
+    }
+  }
+
+  async function fetchNodes(source: Source) {
+    setUpdatingSources(ids => [...ids, source.id]);
+    try {
+      await api(`/api/profiles/${selectedProfileId}/sources/${source.id}/refresh`, { method: "POST" });
+      invalidatePreview();
+      showStatus(`「${source.name}」节点缓存已更新`);
+    } catch (error) {
+      showStatus(`「${source.name}」更新失败：${error instanceof Error ? error.message : "请求失败"}`);
+    } finally {
+      setUpdatingSources(ids => ids.filter(id => id !== source.id));
+      await loadSources(selectedProfileId);
+    }
+  }
+
+  async function refreshPage() {
+    setRefreshing(true);
+    try {
+      await Promise.all([loadProfiles(), loadSources(),
+        ...(["dashboard", "rules"].includes(activeTab) ? [loadRules()] : []),
+        ...(activeTab === "settings" ? [loadRemoteRulesets()] : []),
+        ...(activeTab === "preview" ? [loadPreview()] : []),
+      ]);
+      showStatus("页面数据已刷新");
+    } catch (error) {
+      showStatus(`刷新失败：${error instanceof Error ? error.message : "请求失败"}`);
+    } finally {
+      setRefreshing(false);
     }
   }
 
@@ -500,6 +658,7 @@ export function RuleManagerApp() {
       type: form.get("type"),
       value: form.get("value") || "",
       policyGroup: form.get("policyGroup"),
+      noResolve: form.get("noResolve") === "on",
       mode: form.get("mode"),
       priority: Number(form.get("priority") || 0),
       enabled: form.get("enabled") === "on",
@@ -512,7 +671,7 @@ export function RuleManagerApp() {
       });
       setDrawerRule(null);
       showStatus(isEditing ? "规则已更新" : "规则已添加");
-      await loadRules();
+      await refreshAfterRuleChange();
     } catch (error) {
       showStatus(`规则保存失败：${error instanceof Error ? error.message : "未知错误"}`);
     }
@@ -523,7 +682,7 @@ export function RuleManagerApp() {
       method: "PATCH",
       body: JSON.stringify({ enabled: !rule.enabled }),
     });
-    await loadRules();
+    await refreshAfterRuleChange();
   }
 
   async function batchUpdateRules(patch: Partial<Pick<Rule, "enabled" | "policyGroup" | "mode">>) {
@@ -536,13 +695,13 @@ export function RuleManagerApp() {
     ));
     setSelectedRuleIds([]);
     setStatus(`已批量更新 ${selectedRuleIds.length} 条规则`);
-    await loadRules();
+    await refreshAfterRuleChange();
   }
 
   async function deleteRule(rule: Rule) {
     if (!window.confirm(`删除规则 ${displayRuleType(rule.type)},${rule.value || rule.policyGroup}？`)) return;
     await api(`/api/rules/${rule.id}`, { method: "DELETE" });
-    await loadRules();
+    await refreshAfterRuleChange();
   }
 
   async function importRules(event: React.FormEvent<HTMLFormElement>) {
@@ -558,24 +717,110 @@ export function RuleManagerApp() {
       }),
     });
     setStatus(`已导入 ${data.data.length} 条规则，错误 ${data.errors.length} 条`);
-    await loadRules();
+    await refreshAfterRuleChange();
   }
 
   async function loadPreview() {
     if (!selectedProfileId) return;
-    const data = await api<{ data: typeof preview }>(`/api/profiles/${selectedProfileId}/preview`);
-    setPreview(data.data);
+    const sequence = ++previewRequest.current;
+    setPreviewLoading(true);
+    try {
+      const data = await api<{ data: Preview }>(`/api/profiles/${selectedProfileId}/preview`);
+      if (sequence === previewRequest.current) setPreview(data.data);
+    } catch (error) {
+      if (sequence !== previewRequest.current) return;
+      const message = error instanceof Error ? error.message : "请求失败";
+      setPreview(previous => previous && { ...previous, final: null, rulePreview: [], previewError: message });
+      throw error;
+    } finally {
+      if (sequence === previewRequest.current) setPreviewLoading(false);
+    }
   }
 
   async function updateProfilePatch(patch: Partial<Pick<Profile, "name" | "description" | "defaultTarget" | "upstreamConfigUrl" | "nodeExcludeRegex" | "subscriptionInfoSourceId">>, message: string) {
     if (!selectedProfile) return;
-    const data = await api<{ data: Profile }>(`/api/profiles/${selectedProfile.id}`, {
+    await api(`/api/profiles/${selectedProfile.id}`, {
       method: "PATCH",
       body: JSON.stringify(patch),
     });
-    setProfiles((current) => current.map((profile) => profile.id === data.data.id ? { ...profile, ...data.data } : profile));
-    setPreview(null);
+    invalidatePreview();
+    await loadProfiles();
+    if (patch.upstreamConfigUrl !== undefined && patch.upstreamConfigUrl !== selectedProfile.upstreamConfigUrl) {
+      void loadRuleDiagnostics();
+    }
     showStatus(message);
+  }
+
+  async function createRemoteRuleset(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!selectedProfileId) return;
+    const formElement = event.currentTarget;
+    const form = new FormData(formElement);
+    await api(`/api/profiles/${selectedProfileId}/remote-rulesets`, {
+      method: "POST",
+      body: JSON.stringify({
+        name: form.get("name"),
+        url: form.get("url"),
+        policyGroup: form.get("policyGroup"),
+        category: form.get("category") || "AI",
+        syncIntervalHours: Number(form.get("syncIntervalHours") ?? 24),
+        enabled: true,
+      }),
+    });
+    formElement.reset();
+    showStatus("远程规则集已添加");
+    await loadRemoteRulesets();
+  }
+
+  async function updateRemoteRuleset(remote: RemoteRuleset, patch: Partial<RemoteRuleset>) {
+    if (!selectedProfileId) return;
+    try {
+      const result = await api<{ data: RemoteRuleset }>(`/api/profiles/${selectedProfileId}/remote-rulesets/${remote.id}`, {
+        method: "PATCH", body: JSON.stringify(patch),
+      });
+      setRemoteRulesets(items => items.map(item => item.id === result.data.id ? result.data : item));
+      showStatus("远程规则集设置已保存");
+    } catch (error) {
+      showStatus(`保存失败：${error instanceof Error ? error.message : "请求失败"}`);
+    }
+  }
+
+  async function deleteRemoteRuleset(remote: RemoteRuleset) {
+    if (!selectedProfileId) return;
+    if (!window.confirm(`删除远程规则集「${remote.name}」并软删除其同步规则？`)) return;
+    await api(`/api/profiles/${selectedProfileId}/remote-rulesets/${remote.id}`, { method: "DELETE" });
+    showStatus("远程规则集已删除");
+    await Promise.all([loadRemoteRulesets(), refreshAfterRuleChange()]);
+  }
+
+  async function syncRemoteRuleset(remote: RemoteRuleset) {
+    if (!selectedProfileId) return;
+    setRemoteSyncingId(remote.id);
+    try {
+      const data = await api<{
+        data: {
+          created: number;
+          updated: number;
+          removed: number;
+          skippedLocal: number;
+          skippedUpstream: number;
+          overrideRequired: number;
+          remoteRuleset: RemoteRuleset;
+        };
+      }>(`/api/profiles/${selectedProfileId}/remote-rulesets/${remote.id}/sync`, {
+        method: "POST",
+      });
+      const result = data.data;
+      showStatus(
+        `同步完成：新增 ${result.created}，更新 ${result.updated}，移除 ${result.removed}，本地去重 ${result.skippedLocal}，上游同组去重 ${result.skippedUpstream}，异组冲突 ${result.overrideRequired}`,
+      );
+      await Promise.all([loadRemoteRulesets(), refreshAfterRuleChange()]);
+    } catch (error) {
+      showStatus(error instanceof Error ? error.message : "远程规则同步失败");
+      await loadRemoteRulesets();
+    } finally {
+      setRemoteSyncingId("");
+    }
   }
 
   async function updateSelectedProfile(event: React.FormEvent<HTMLFormElement>) {
@@ -588,7 +833,7 @@ export function RuleManagerApp() {
       defaultTarget: String(form.get("defaultTarget") || "clash"),
       upstreamConfigUrl: String(form.get("upstreamConfigUrl") || selectedProfile.upstreamConfigUrl),
       nodeExcludeRegex: String(form.get("nodeExcludeRegex") || "").trim() || null,
-      subscriptionInfoSourceId: String(form.get("subscriptionInfoSourceId") || "").trim() || null,
+      subscriptionInfoSourceId: form.has("subscriptionInfoSourceId") ? String(form.get("subscriptionInfoSourceId") || "").trim() || null : undefined,
     }, "设置已保存");
   }
 
@@ -608,22 +853,10 @@ export function RuleManagerApp() {
     }, "流量/到期来源已保存，下一次订阅响应会自动使用");
   }
 
-  async function logout() {
-    await api("/api/auth/logout", { method: "POST" });
-    setAuthenticated(false);
-  }
-
-  if (authenticated === null) {
-    return <main className="grid min-h-screen place-items-center bg-background text-sm text-muted-foreground">加载中...</main>;
-  }
-  if (!authenticated) {
-    return <LoginView onLogin={() => setAuthenticated(true)} />;
-  }
-
   return (
     <main className="min-h-screen bg-background text-foreground">
-      <div className="grid min-h-screen lg:grid-cols-[248px_1fr]">
-        <aside className="border-b border-border bg-card lg:border-b-0 lg:border-r">
+      <div className="grid min-h-screen grid-cols-1 lg:grid-cols-[248px_minmax(0,1fr)]">
+        <aside className="min-w-0 border-b border-border bg-card lg:border-b-0 lg:border-r">
           <div className="flex items-center justify-between gap-3 px-4 py-4">
             <div>
               <div className="text-sm font-semibold">ACL4SSR Manager</div>
@@ -634,7 +867,7 @@ export function RuleManagerApp() {
               variant="ghost"
               aria-label="Toggle dark mode"
               className="px-2"
-              onClick={() => setDark((value) => !value)}
+              onClick={toggleDark}
             >
               {dark ? <Sun size={17} /> : <Moon size={17} />}
             </Button>
@@ -656,7 +889,7 @@ export function RuleManagerApp() {
               );
             })}
           </nav>
-          <div className="hidden border-t border-border p-3 lg:block">
+          <div className="border-t border-border px-3 py-2">
             <label className="grid gap-1 text-xs text-muted-foreground">
               当前 Profile
               <select className={inputClass()} value={selectedProfileId} onChange={(event) => setSelectedProfileId(event.target.value)}>
@@ -677,13 +910,13 @@ export function RuleManagerApp() {
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <Button variant="secondary" onClick={() => navigator.clipboard.writeText(selectedProfile ? `${location.origin}/sub/${selectedProfile.token}?target=clash` : "")}>
+              <Button variant="secondary" disabled={!selectedProfile} onClick={() => navigator.clipboard.writeText(selectedProfile ? `${location.origin}/sub/${selectedProfile.token}?target=${encodeURIComponent(selectedProfile.defaultTarget)}` : "")}>
                 <Clipboard size={16} />
                 复制订阅 URL
               </Button>
-              <Button variant="ghost" onClick={() => void loadProfiles()}>
+              <Button variant="ghost" disabled={refreshing} onClick={() => void refreshPage()}>
                 <RefreshCw size={16} />
-                刷新
+                {refreshing ? "刷新中…" : "刷新"}
               </Button>
               <Button variant="ghost" onClick={() => void logout()}>退出</Button>
             </div>
@@ -712,6 +945,10 @@ export function RuleManagerApp() {
                 onCreate={createOrUpdateSource}
                 onUpdateNodeFilter={updateNodeFilter}
                 onUpdateSubscriptionInfoSource={updateSubscriptionInfoSource}
+                key={selectedProfileId}
+                saving={savingSource}
+                updating={updatingSources}
+                onFetch={fetchNodes}
                 onEdit={setEditingSource}
                 onCancelEdit={() => setEditingSource(null)}
                 onToggle={toggleSource}
@@ -723,6 +960,7 @@ export function RuleManagerApp() {
             {activeTab === "rules" ? (
               <RulesView
                 rules={filteredRules}
+                policyGroupOptions={policyGroupOptions}
                 search={search}
                 setSearch={setSearch}
                 diagnostics={ruleDiagnostics}
@@ -739,9 +977,11 @@ export function RuleManagerApp() {
                   value: "",
                   policyGroup: "🚀 节点选择",
                   mode: "PIN",
+                  noResolve: false,
                   enabled: true,
                   priority: rules.length,
                   note: null,
+                  remoteRulesetId: null,
                 })}
                 onEdit={setDrawerRule}
                 onToggle={toggleRule}
@@ -750,11 +990,24 @@ export function RuleManagerApp() {
             ) : null}
 
             {activeTab === "preview" ? (
-              <PreviewView selectedProfile={selectedProfile} preview={preview} onLoad={loadPreview} />
+              <PreviewView selectedProfile={selectedProfile} preview={preview} loading={previewLoading}
+                onLoad={() => void loadPreview().catch(error => showStatus(`生成预览失败：${error instanceof Error ? error.message : "请求失败"}`))} />
             ) : null}
 
             {activeTab === "settings" ? (
-              <SettingsView selectedProfile={selectedProfile} sources={sources} onSubmit={updateSelectedProfile} />
+              <SettingsView
+                selectedProfile={selectedProfile}
+                sources={sources}
+                remoteRulesets={remoteRulesets}
+                remoteRulesetDefaults={remoteRulesetDefaults}
+                policyGroupOptions={policyGroupOptions}
+                remoteSyncingId={remoteSyncingId}
+                onSubmit={updateSelectedProfile}
+                onCreateRemoteRuleset={createRemoteRuleset}
+                onUpdateRemoteRuleset={updateRemoteRuleset}
+                onDeleteRemoteRuleset={deleteRemoteRuleset}
+                onSyncRemoteRuleset={syncRemoteRuleset}
+              />
             ) : null}
           </div>
         </section>
@@ -762,6 +1015,7 @@ export function RuleManagerApp() {
 
       {drawerRule ? (
         <RuleDrawer
+          policyGroupOptions={policyGroupOptions}
           rule={drawerRule.id ? drawerRule : null}
           initial={drawerRule}
           onClose={() => setDrawerRule(null)}
@@ -848,8 +1102,11 @@ function SourcesView({
   onCancelEdit,
   onToggle,
   onDelete,
-  onReload,
+  onReload, saving, updating, onFetch,
 }: {
+  saving: boolean;
+  updating: string[];
+  onFetch: (source: Source) => void;
   selectedProfile?: Profile;
   sources: Source[];
   editingSource: Source | null;
@@ -863,50 +1120,69 @@ function SourcesView({
   onReload: () => void;
 }) {
   const subscriptionSources = sources.filter((source) => source.type === "SUBSCRIPTION");
-  const selectedInfoSource = sources.find((source) => source.id === selectedProfile?.subscriptionInfoSourceId);
+  const selectedInfoSource = subscriptionSources.find((source) => source.id === selectedProfile?.subscriptionInfoSourceId);
   return (
-    <div className="grid gap-4 xl:grid-cols-[1fr_420px]">
-      <TableShell>
-        <table className="w-full min-w-[980px] text-left text-sm">
-          <thead className="border-b border-border text-xs text-muted-foreground">
-            <tr><th className="p-3">名称</th><th>类型</th><th>状态</th><th>用量/到期</th><th>排序</th><th>内容</th><th>操作</th></tr>
-          </thead>
-          <tbody>
-            {sources.map((source) => {
-              const sourceStatus = parseSourceStatus(source.lastStatus);
-              const userInfo = sourceStatus?.userInfo;
-              const used = userInfo ? userInfo.upload + userInfo.download : null;
-              return (
-                <tr key={source.id} className="border-b border-border/70">
-                  <td className="p-3 font-medium">{source.name}<div className="text-xs text-muted-foreground">{source.tag}</div></td>
-                  <td><Badge tone="info">{source.type}</Badge></td>
-                  <td>{source.enabled ? <Badge tone="good">启用</Badge> : <Badge>停用</Badge>}</td>
-                  <td className="min-w-[160px] text-xs">
-                    {userInfo ? (
-                      <div className="grid gap-1">
-                        <span className="font-medium">{formatBytes(used ?? 0)} / {formatBytes(userInfo.total)}</span>
-                        <span className="text-muted-foreground">{formatExpire(userInfo.expire)}</span>
-                      </div>
-                    ) : (
-                      <span className="text-muted-foreground">{sourceStatus?.message ?? "未获取"}</span>
-                    )}
-                  </td>
-                  <td>{source.sortOrder}</td>
-                  <td className="max-w-[420px] break-all text-xs text-muted-foreground">{source.value}</td>
-                  <td>
-                    <div className="flex gap-1">
-                      <Button variant="ghost" onClick={() => onEdit(source)}>编辑</Button>
-                      <Button variant="ghost" onClick={() => onToggle(source)}>{source.enabled ? "停用" : "启用"}</Button>
-                      <Button variant="ghost" aria-label="Delete source" onClick={() => onDelete(source)}><Trash2 size={15} /></Button>
-                    </div>
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </TableShell>
-      <div className="grid content-start gap-4">
+    <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_360px]">
+      <section className="grid min-w-0 gap-3" aria-label="订阅源列表">
+        <div className="flex items-center justify-between">
+          <h2 className="font-semibold">订阅源（{sources.length}）</h2>
+          <Button variant="ghost" onClick={onReload}><RefreshCw size={15} />刷新用量</Button>
+        </div>
+        {!sources.length && <p className="rounded-lg border border-border p-4 text-sm">尚无订阅源，请先添加机场或节点。</p>}
+        {sources.map(source => {
+          const info = parseSourceStatus(source.lastStatus)?.userInfo;
+          const subscription = source.type === "SUBSCRIPTION";
+          return <article key={source.id} className="grid gap-3 rounded-lg border border-border bg-card p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="break-all font-semibold">{source.name}</h3>
+              <Badge tone={source.enabled ? "good" : "info"}>{source.enabled ? "启用" : "停用"}</Badge>
+            </div>
+            <p className="text-xs text-muted-foreground">{subscription ? (source.manualUpdate ? "手动更新" : "自动更新") : source.type === "NODE" ? "单条节点" : "批量节点"}{source.tag && ` · ${source.tag}`}</p>
+            {subscription && <div className="grid gap-1 text-sm">
+              <div>{source.nodeCachedAt ? `已缓存 ${source.nodeCount} 个节点 · ${new Date(source.nodeCachedAt).toLocaleString()}` : "尚无缓存，请先获取节点"}</div>
+              {source.nodeError && <p className="text-amber-700 dark:text-amber-300">{source.nodeError}。{source.nodeCachedAt ? "继续使用上次成功的节点。" : "尚无可回退的节点。"}</p>}
+              {info && <p className="text-xs text-muted-foreground">{formatBytes(info.upload + info.download)} / {formatBytes(info.total)} · {formatExpire(info.expire)}</p>}
+            </div>}
+            <div className="flex flex-wrap gap-1">
+              {subscription && <Button variant="secondary" disabled={!source.enabled || updating.includes(source.id)} onClick={() => onFetch(source)}>
+                <RefreshCw size={15} />{updating.includes(source.id) ? "正在获取…" : "获取节点"}</Button>}
+              <Button variant="ghost" onClick={() => onEdit(source)}>编辑</Button>
+              <Button variant="ghost" onClick={() => onToggle(source)}>{source.enabled ? "停用" : "启用"}</Button>
+              <Button variant="ghost" aria-label={`删除 ${source.name}`} onClick={() => onDelete(source)}><Trash2 size={15} /></Button>
+            </div>
+          </article>;
+        })}
+      </section>
+      <div className="grid min-w-0 content-start gap-4">
+        <form key={editingSource?.id ?? "new-source"} onSubmit={onCreate} className="rounded-lg border border-border bg-card p-4">
+          <div className="mb-3 flex items-center justify-between">
+            <h2 className="text-sm font-semibold">{editingSource ? "编辑订阅源" : "添加订阅源"}</h2>
+            <div className="flex gap-1">
+              {editingSource ? <Button type="button" variant="ghost" onClick={onCancelEdit}>取消</Button> : null}
+
+            </div>
+          </div>
+          <div className="grid gap-3">
+            <Field label="名称"><input className={inputClass()} name="name" required defaultValue={editingSource?.name ?? ""} placeholder="机场 A / 手动节点" /></Field>
+            <Field label="类型">
+              <select className={inputClass()} name="type" defaultValue={editingSource?.type ?? "SUBSCRIPTION"}>
+                <option value="SUBSCRIPTION">机场订阅 URL</option>
+                <option value="NODE">单条节点直链</option>
+                <option value="BULK">批量节点</option>
+              </select>
+            </Field>
+            <label className="flex items-start gap-2 text-sm"><input className="mt-1" type="checkbox" name="manualUpdate" defaultChecked={editingSource?.manualUpdate ?? false} />
+              <span>机场仅手动更新<small className="mt-1 block text-muted-foreground">在机场网站放行后点击“获取节点”。路由器随后读取缓存。自动模式会随请求更新，并每日补刷。</small></span>
+            </label>
+            <Field label="内容"><textarea className={inputClass()} name="value" required rows={7} defaultValue={editingSource?.value ?? ""} placeholder="https://... 或 vmess://..." /></Field>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label="Tag"><input className={inputClass()} name="tag" defaultValue={editingSource?.tag ?? ""} placeholder="可选" /></Field>
+              <Field label="排序"><input className={inputClass()} name="sortOrder" type="number" defaultValue={editingSource?.sortOrder ?? sources.length} /></Field>
+            </div>
+            <label className="flex items-center gap-2 text-sm"><input type="checkbox" name="enabled" defaultChecked={editingSource?.enabled ?? true} />启用</label>
+            <Button type="submit" disabled={saving || !selectedProfile}><Plus size={16} />{saving ? "正在保存…" : editingSource ? "保存" : "添加"}</Button>
+          </div>
+        </form>
         <form key={`subscription-info-${selectedProfile?.id ?? "none"}-${selectedProfile?.subscriptionInfoSourceId ?? ""}`} onSubmit={onUpdateSubscriptionInfoSource} className="rounded-lg border border-border bg-card p-4">
           <div className="mb-3">
             <h2 className="text-sm font-semibold">流量/到期来源</h2>
@@ -917,6 +1193,7 @@ function SourcesView({
           <div className="grid gap-3">
             <Field label="指定订阅源">
               <select
+                key={selectedInfoSource?.id ?? ""}
                 className={inputClass()}
                 name="subscriptionInfoSourceId"
                 defaultValue={selectedProfile?.subscriptionInfoSourceId ?? ""}
@@ -932,7 +1209,7 @@ function SourcesView({
               <span className="break-all">
                 当前：{selectedInfoSource ? selectedInfoSource.name : "自动汇总所有机场订阅"}
               </span>
-              <Button type="submit" variant="secondary" disabled={!selectedProfile}>保存来源</Button>
+              <Button type="submit" variant="secondary" disabled={!selectedProfile || !subscriptionSources.length}>保存来源</Button>
             </div>
           </div>
         </form>
@@ -961,32 +1238,7 @@ function SourcesView({
             </div>
           </div>
         </form>
-        <form key={editingSource?.id ?? "new-source"} onSubmit={onCreate} className="rounded-lg border border-border bg-card p-4">
-          <div className="mb-3 flex items-center justify-between">
-            <h2 className="text-sm font-semibold">{editingSource ? "编辑订阅源" : "添加订阅源"}</h2>
-            <div className="flex gap-1">
-              {editingSource ? <Button type="button" variant="ghost" onClick={onCancelEdit}>取消</Button> : null}
-              <Button type="button" variant="ghost" onClick={onReload}><RefreshCw size={15} />刷新元信息</Button>
-            </div>
-          </div>
-          <div className="grid gap-3">
-            <Field label="名称"><input className={inputClass()} name="name" required defaultValue={editingSource?.name ?? ""} placeholder="机场 A / 手动节点" /></Field>
-            <Field label="类型">
-              <select className={inputClass()} name="type" defaultValue={editingSource?.type ?? "SUBSCRIPTION"}>
-                <option value="SUBSCRIPTION">机场订阅 URL</option>
-                <option value="NODE">单条节点直链</option>
-                <option value="BULK">批量节点</option>
-              </select>
-            </Field>
-            <Field label="内容"><textarea className={inputClass()} name="value" required rows={7} defaultValue={editingSource?.value ?? ""} placeholder="https://... 或 vmess://..." /></Field>
-            <div className="grid gap-3 sm:grid-cols-2">
-              <Field label="Tag"><input className={inputClass()} name="tag" defaultValue={editingSource?.tag ?? ""} placeholder="可选" /></Field>
-              <Field label="排序"><input className={inputClass()} name="sortOrder" type="number" defaultValue={editingSource?.sortOrder ?? sources.length} /></Field>
-            </div>
-            <label className="flex items-center gap-2 text-sm"><input type="checkbox" name="enabled" defaultChecked={editingSource?.enabled ?? true} />启用</label>
-            <Button type="submit"><Plus size={16} />{editingSource ? "保存" : "添加"}</Button>
-          </div>
-        </form>
+
       </div>
     </div>
   );
@@ -994,6 +1246,7 @@ function SourcesView({
 
 function RulesView({
   rules,
+  policyGroupOptions,
   search,
   setSearch,
   diagnostics,
@@ -1009,6 +1262,7 @@ function RulesView({
   onDelete,
 }: {
   rules: Rule[];
+  policyGroupOptions: string[];
   search: string;
   setSearch: (value: string) => void;
   diagnostics: Record<string, Diagnosis>;
@@ -1024,6 +1278,7 @@ function RulesView({
   onDelete: (rule: Rule) => void;
 }) {
   const [batchPolicy, setBatchPolicy] = useState(policyGroups[0]);
+  const [batchMode, setBatchMode] = useState<Rule["mode"]>("PIN");
   const allSelected = rules.length > 0 && rules.every((rule) => selectedRuleIds.includes(rule.id));
   const conflictCount = rules.filter((rule) => diagnostics[rule.id]?.status === "OVERRIDE_REQUIRED").length;
   const duplicateCount = rules.filter((rule) => diagnostics[rule.id]?.status === "SAME_GROUP").length;
@@ -1054,7 +1309,7 @@ function RulesView({
           : "border-border bg-card text-muted-foreground"
       }`}>
         <AlertTriangle size={16} />
-        <span>{diagnosticsLoading ? "正在扫描上游规则" : conflictCount ? `发现 ${conflictCount} 条异组冲突` : "当前列表没有异组冲突"}</span>
+        <span>{diagnosticsLoading ? "正在扫描上游规则" : diagnosticsError ? "诊断未完成" : conflictCount ? `发现 ${conflictCount} 条异组冲突` : "当前列表没有异组冲突"}</span>
         {duplicateCount ? <Badge tone="good">同策略重复 {duplicateCount}</Badge> : null}
         {diagnosticsError ? <span className="text-destructive">{diagnosticsError}</span> : null}
       </div>
@@ -1064,9 +1319,13 @@ function RulesView({
           <Button variant="ghost" onClick={() => onBatchUpdate({ enabled: true })}>批量启用</Button>
           <Button variant="ghost" onClick={() => onBatchUpdate({ enabled: false })}>批量停用</Button>
           <select className={`${inputClass()} max-w-[220px]`} value={batchPolicy} onChange={(event) => setBatchPolicy(event.target.value)}>
-            {policyGroups.map((group) => <option key={group} value={group}>{group}</option>)}
+            {policyGroupOptions.map((group) => <option key={group} value={group}>{group}</option>)}
           </select>
           <Button variant="secondary" onClick={() => onBatchUpdate({ policyGroup: batchPolicy })}>批量改策略组</Button>
+          <select className={`${inputClass()} max-w-[160px]`} value={batchMode} onChange={(event) => setBatchMode(event.target.value as Rule["mode"])}>
+            {ruleModes.map((mode) => <option key={mode.value} value={mode.value}>{mode.label}</option>)}
+          </select>
+          <Button variant="secondary" onClick={() => onBatchUpdate({ mode: batchMode })}>批量改模式</Button>
           <Button variant="ghost" onClick={() => setSelectedRuleIds([])}>清空选择</Button>
         </div>
       ) : null}
@@ -1096,8 +1355,13 @@ function RulesView({
                     onChange={() => toggleSelection(rule.id)}
                   />
                 </td>
-                <td><Badge>{rule.category}</Badge></td>
-                <td className="max-w-[320px] break-all font-mono text-xs">{displayRuleType(rule.type)},{rule.value || rule.policyGroup}</td>
+                <td>
+                  <div className="flex flex-wrap items-center gap-1">
+                    <Badge>{rule.category}</Badge>
+                    {rule.remoteRulesetId ? <Badge tone="info">远程同步</Badge> : null}
+                  </div>
+                </td>
+                <td className="max-w-[320px] break-all font-mono text-xs">{displayRuleType(rule.type)},{rule.value || rule.policyGroup}{rule.noResolve && <Badge>no-resolve</Badge>}</td>
                 <td>{rule.policyGroup}</td>
                 <td><ModeBadge mode={rule.mode} /></td>
                 <td className="max-w-[260px]">
@@ -1124,14 +1388,21 @@ function RulesView({
 function PreviewView({
   selectedProfile,
   preview,
+  loading,
   onLoad,
 }: {
   selectedProfile?: Profile;
-  preview: { config: string; subscriptionUrl: string; subconverterUrl: string; rulePreview: string[]; sourceItems: string[] } | null;
+  preview: Preview | null;
+  loading: boolean;
   onLoad: () => void;
 }) {
+  const [domain, setDomain] = useState("");
+  const host = domain.trim();
+  const valid = /^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*\.?$/i.test(host) && !/^\d+(?:\.\d+){3}\.?$/.test(host);
+  const final = preview?.final;
+  const matches = useMemo(() => valid && final ? matchDomainRules(host, final.rules) : [], [host, final, valid]);
   return (
-    <div className="grid gap-4">
+    <div className="grid min-w-0 gap-4">
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card p-3 text-sm">
         <div>
           <div className="font-medium">节点过滤</div>
@@ -1139,18 +1410,58 @@ function PreviewView({
             {selectedProfile?.nodeExcludeRegex ? <span className="font-mono">{selectedProfile.nodeExcludeRegex}</span> : "未启用"}
           </div>
         </div>
-        <Button onClick={onLoad}><RefreshCw size={16} />生成预览</Button>
+        <Button disabled={loading || !selectedProfile} onClick={onLoad}>
+          <RefreshCw size={16} className={loading ? "animate-spin" : ""} />
+          {loading ? "正在生成…" : "生成预览"}
+        </Button>
       </div>
+      {preview?.previewError && (
+        <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-sm" role="alert">
+          最终 Clash 配置预览失败。{preview.previewError}
+        </div>
+      )}
+      {final && (
+        <section className="grid min-w-0 gap-3 rounded-lg border border-border bg-card p-4 text-sm">
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="font-semibold">最终 Clash 配置</h2>
+            <Badge tone={final.stale ? "warn" : "good"}>{final.stale ? "已回退到缓存" : "本次生成"}</Badge>
+            <span>{final.ruleCount} 条规则 · {final.nodeCount} 个节点</span>
+            <span className="text-xs text-muted-foreground">{new Date(final.generatedAt).toLocaleString()}</span>
+          </div>
+          <Field label="查询域名在完整规则中的匹配顺序">
+            <input className={inputClass()} type="search" value={domain} onChange={event => setDomain(event.target.value)}
+              autoCapitalize="off" autoComplete="off" spellCheck={false} placeholder="例如 clientservices.googleapis.com" />
+          </Field>
+          {host && (
+            <div className="grid max-h-80 gap-2 overflow-auto" aria-live="polite">
+              {!valid ? <span>请输入域名，不含协议、路径或端口。中文域名请使用 Punycode。</span>
+                : matches.length === 0 ? <span>没有找到匹配的域名或兜底规则。</span>
+                : matches.map((index, order) => (
+                  <div key={index} className="flex flex-wrap items-center gap-2 rounded-md bg-muted px-3 py-2">
+                    <Badge tone={order === 0 ? "good" : "neutral"}>{order === 0 ? "首条匹配" : "后续候选"}</Badge>
+                    <span>第 {index + 1} 条</span>
+                    <code className="break-all text-xs">{final.rules[index]}</code>
+                    <span className="break-all text-xs text-muted-foreground">来源 · {final.origins[index] || "未知"}</span>
+                  </div>
+                ))}
+            </div>
+          )}
+          <p className="text-xs leading-5 text-muted-foreground">
+            仅在本地按顺序匹配 DOMAIN、DOMAIN-SUFFIX、DOMAIN-KEYWORD 和 MATCH / FINAL。
+            进程、IP、GEOIP、客户端覆写等会影响实际命中，请以客户端连接日志为准。
+          </p>
+        </section>
+      )}
       {preview ? (
-        <div className="grid gap-4 xl:grid-cols-2">
+        <div className="grid min-w-0 gap-4 xl:grid-cols-2">
           <CodePanel title="订阅 URL" content={preview.subscriptionUrl} />
           <CodePanel title="subconverter 实际调用" content={preview.subconverterUrl || "暂无启用订阅源"} />
           <CodePanel title="订阅源合并顺序" content={preview.sourceItems.join("\n") || "暂无启用订阅源"} />
-          <CodePanel title="最终规则前 100 条" content={preview.rulePreview.join("\n")} />
+          {final && <CodePanel title="最终 Clash 规则前 100 条" content={preview.rulePreview.join("\n")} />}
           <CodePanel title="动态外部配置" content={preview.config} />
         </div>
       ) : (
-        <EmptyState text="点击生成预览查看最终 config 和订阅地址。" />
+        <EmptyState text={loading ? "正在生成最终 Clash 配置…" : "点击生成预览查看完整规则匹配、动态配置和订阅地址。"} />
       )}
     </div>
   );
@@ -1159,60 +1470,190 @@ function PreviewView({
 function SettingsView({
   selectedProfile,
   sources,
+  remoteRulesets,
+  remoteRulesetDefaults,
+  policyGroupOptions,
+  remoteSyncingId,
   onSubmit,
+  onCreateRemoteRuleset,
+  onUpdateRemoteRuleset,
+  onDeleteRemoteRuleset,
+  onSyncRemoteRuleset,
 }: {
   selectedProfile?: Profile;
   sources: Source[];
+  remoteRulesets: RemoteRuleset[];
+  remoteRulesetDefaults: RemoteRulesetDefaults | null;
+  policyGroupOptions: string[];
+  remoteSyncingId: string;
   onSubmit: (event: React.FormEvent<HTMLFormElement>) => void;
+  onCreateRemoteRuleset: (event: React.FormEvent<HTMLFormElement>) => void;
+  onUpdateRemoteRuleset: (remote: RemoteRuleset, patch: Partial<RemoteRuleset>) => void;
+  onDeleteRemoteRuleset: (remote: RemoteRuleset) => void;
+  onSyncRemoteRuleset: (remote: RemoteRuleset) => void;
 }) {
   const subscriptionSources = sources.filter((source) => source.type === "SUBSCRIPTION");
+  const groupOptions = policyGroupOptions.length ? policyGroupOptions : policyGroups;
   return (
-    <form key={selectedProfile?.id ?? "no-profile"} onSubmit={onSubmit} className="grid gap-4 rounded-lg border border-border bg-card p-4">
-      <h2 className="text-sm font-semibold">部署参数</h2>
-      <dl className="mt-4 grid gap-3 text-sm">
-        <div><dt className="text-muted-foreground">当前 Profile Token</dt><dd className="break-all font-mono text-xs">{selectedProfile?.token ?? "未选择"}</dd></div>
-        <div><dt className="text-muted-foreground">健康检查</dt><dd className="break-all font-mono text-xs">/health/live · /health/ready</dd></div>
-      </dl>
-      <div className="grid gap-3">
-        <Field label="默认 target">
-          <input className={inputClass()} name="defaultTarget" defaultValue={selectedProfile?.defaultTarget ?? "clash"} disabled={!selectedProfile} />
-        </Field>
-        <Field label="上游配置">
-          <input className={inputClass()} name="upstreamConfigUrl" defaultValue={selectedProfile?.upstreamConfigUrl ?? ""} disabled={!selectedProfile} />
-        </Field>
-        <Field label="流量/到期来源">
-          <select
-            className={inputClass()}
-            name="subscriptionInfoSourceId"
-            defaultValue={selectedProfile?.subscriptionInfoSourceId ?? ""}
-            disabled={!selectedProfile || !subscriptionSources.length}
-          >
-            <option value="">自动汇总所有机场订阅</option>
-            {subscriptionSources.map((source) => (
-              <option key={source.id} value={source.id}>{source.name}{source.enabled ? "" : "（已停用）"}</option>
-            ))}
-          </select>
-        </Field>
-        <Field label="节点排除正则">
-          <input className={inputClass()} name="nodeExcludeRegex" defaultValue={selectedProfile?.nodeExcludeRegex ?? ""} placeholder="官网|到期时间|剩余流量" disabled={!selectedProfile} />
-        </Field>
-        <Button type="submit" disabled={!selectedProfile}>保存设置</Button>
-      </div>
-    </form>
+    <div className="grid gap-4">
+      <form key={selectedProfile?.id ?? "no-profile"} onSubmit={onSubmit} className="grid gap-4 rounded-lg border border-border bg-card p-4">
+        <h2 className="text-sm font-semibold">部署参数</h2>
+        <dl className="mt-4 grid gap-3 text-sm">
+          <div><dt className="text-muted-foreground">当前 Profile Token</dt><dd className="break-all font-mono text-xs">{selectedProfile?.token ?? "未选择"}</dd></div>
+          <div><dt className="text-muted-foreground">健康检查</dt><dd className="break-all font-mono text-xs">/health/live · /health/ready</dd></div>
+        </dl>
+        <div className="grid gap-3">
+          <Field label="默认 target">
+            <input className={inputClass()} name="defaultTarget" defaultValue={selectedProfile?.defaultTarget ?? "clash"} disabled={!selectedProfile} />
+          </Field>
+          <Field label="上游配置">
+            <input className={inputClass()} name="upstreamConfigUrl" defaultValue={selectedProfile?.upstreamConfigUrl ?? ""} disabled={!selectedProfile} />
+          </Field>
+          <Field label="流量/到期来源">
+            <select
+              key={subscriptionSources.find(source => source.id === selectedProfile?.subscriptionInfoSourceId)?.id ?? ""}
+              className={inputClass()}
+              name="subscriptionInfoSourceId"
+              defaultValue={selectedProfile?.subscriptionInfoSourceId ?? ""}
+              disabled={!selectedProfile || !subscriptionSources.length}
+            >
+              <option value="">自动汇总所有机场订阅</option>
+              {subscriptionSources.map((source) => (
+                <option key={source.id} value={source.id}>{source.name}{source.enabled ? "" : "（已停用）"}</option>
+              ))}
+            </select>
+          </Field>
+          <Field label="节点排除正则">
+            <input className={inputClass()} name="nodeExcludeRegex" defaultValue={selectedProfile?.nodeExcludeRegex ?? ""} placeholder="官网|到期时间|剩余流量" disabled={!selectedProfile} />
+          </Field>
+          <Button type="submit" disabled={!selectedProfile}>保存设置</Button>
+        </div>
+      </form>
+
+      <section className="grid gap-4 rounded-lg border border-border bg-card p-4">
+        <div>
+          <h2 className="text-sm font-semibold">远程规则集</h2>
+          <p className="mt-1 text-xs text-muted-foreground">
+            拉取无策略组的远程 list（如 Anthropic/Claude），合并进指定 ACL4SSR 策略组；同步后可在规则页查看冲突并设置置顶覆盖或过滤上游。
+          </p>
+        </div>
+
+        <form key={`remote-${selectedProfile?.id ?? "none"}`} onSubmit={onCreateRemoteRuleset} className="grid gap-3 rounded-md border border-border/70 p-3">
+          <div className="grid gap-3 md:grid-cols-2">
+            <Field label="名称">
+              <input className={inputClass()} name="name" required defaultValue={remoteRulesetDefaults?.name ?? "Anthropic / Claude"} disabled={!selectedProfile} />
+            </Field>
+            <Field label="分类">
+              <input className={inputClass()} name="category" required defaultValue={remoteRulesetDefaults?.category ?? "AI"} disabled={!selectedProfile} />
+            </Field>
+          </div>
+          <Field label="远程 URL">
+            <input className={inputClass()} name="url" required defaultValue={remoteRulesetDefaults?.url ?? ""} disabled={!selectedProfile} />
+          </Field>
+          <Field label="目标策略组">
+            <select
+              className={inputClass()}
+              name="policyGroup"
+              defaultValue={remoteRulesetDefaults?.policyGroup ?? "💬 Ai平台"}
+              disabled={!selectedProfile}
+            >
+              {groupOptions.map((group) => <option key={group} value={group}>{group}</option>)}
+            </select>
+          </Field>
+          <Field label="定时更新">
+            <select className={inputClass()} name="syncIntervalHours" defaultValue={24} disabled={!selectedProfile}>{syncOptions}</select>
+          </Field>
+          <Button type="submit" disabled={!selectedProfile}><Plus size={16} />添加远程规则集</Button>
+        </form>
+
+        <TableShell>
+          <table className="w-full min-w-[720px] text-left text-sm">
+            <thead className="border-b border-border text-xs text-muted-foreground">
+              <tr>
+                <th className="p-3">名称</th>
+                <th>目标组</th>
+                <th>分类</th>
+                <th>状态</th>
+                <th>定时更新</th>
+                <th>上次同步</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {remoteRulesets.length ? remoteRulesets.map((remote) => (
+                <tr key={remote.id} className="border-b border-border/70 align-top">
+                  <td className="p-3">
+                    <div className="font-medium">{remote.name}</div>
+                    <div className="mt-1 max-w-[320px] break-all font-mono text-xs text-muted-foreground">{remote.url}</div>
+                  </td>
+                  <td>{remote.policyGroup}</td>
+                  <td><Badge>{remote.category}</Badge></td>
+                  <td>
+                    {remote.enabled ? <Badge tone="good">启用</Badge> : <Badge>停用</Badge>}
+                    {remote.lastStatus ? <div className="mt-1 max-w-[280px] text-xs text-muted-foreground">{remote.lastStatus}</div> : null}
+                  </td>
+                  <td className="text-xs text-muted-foreground">
+                    <select aria-label={`${remote.name} 定时更新`} className={inputClass()} value={remote.syncIntervalHours}
+                      onChange={event => onUpdateRemoteRuleset(remote, { syncIntervalHours: Number(event.target.value) })}>
+                      {syncOptions}
+                    </select>
+                  </td>
+                  <td className="text-xs text-muted-foreground">
+                    {remote.lastSyncedAt ? new Date(remote.lastSyncedAt).toLocaleString() : "尚未同步"}
+                  </td>
+                  <td>
+                    <div className="flex flex-wrap gap-1">
+                      <Button
+                        variant="secondary"
+                        disabled={!remote.enabled || remoteSyncingId === remote.id}
+                        onClick={() => onSyncRemoteRuleset(remote)}
+                      >
+                        <RefreshCw size={15} />
+                        {remoteSyncingId === remote.id ? "同步中" : "同步"}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        onClick={() => onUpdateRemoteRuleset(remote, { enabled: !remote.enabled })}
+                      >
+                        {remote.enabled ? "停用" : "启用"}
+                      </Button>
+                      <Button variant="ghost" aria-label="Delete remote ruleset" onClick={() => onDeleteRemoteRuleset(remote)}>
+                        <Trash2 size={15} />
+                      </Button>
+                    </div>
+                  </td>
+                </tr>
+              )) : (
+                <tr>
+                  <td className="p-4 text-sm text-muted-foreground" colSpan={7}>
+                    尚未添加远程规则集。可一键添加 Claude 规则并同步到「💬 Ai平台」。
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </TableShell>
+      </section>
+    </div>
   );
 }
 
 function RuleDrawer({
+  policyGroupOptions,
   rule,
   initial,
   onClose,
   onSubmit,
 }: {
+  policyGroupOptions: string[];
   rule: Rule | null;
   initial: Rule;
   onClose: () => void;
   onSubmit: (event: React.FormEvent<HTMLFormElement>) => void;
 }) {
+  const [type, setType] = useState(displayRuleType(initial.type));
+  const supportsNoResolve = ["IP-CIDR", "IP-CIDR6", "GEOIP"].includes(type);
+  const options = [...new Set([...policyGroupOptions, initial.policyGroup])];
   return (
     <div className="fixed inset-0 z-30 bg-black/30" role="presentation">
       <aside className="ml-auto h-full w-full max-w-xl overflow-y-auto border-l border-border bg-card p-4 shadow-xl">
@@ -1224,16 +1665,24 @@ function RuleDrawer({
           <Field label="分类"><input className={inputClass()} name="category" defaultValue={initial.category} /></Field>
           <div className="grid gap-3 sm:grid-cols-2">
             <Field label="规则类型">
-              <select className={inputClass()} name="type" defaultValue={displayRuleType(initial.type)}>
-                {ruleTypes.map((type) => <option key={type} value={type}>{type}</option>)}
+              <select className={inputClass()} name="type" value={type} onChange={event => setType(event.target.value)}>
+                {RULE_TYPES.map((type) => <option key={type} value={type}>{type}</option>)}
               </select>
             </Field>
             <Field label="优先级"><input className={inputClass()} name="priority" type="number" defaultValue={initial.priority} /></Field>
           </div>
-          <Field label="规则值"><input className={inputClass()} name="value" defaultValue={initial.value} placeholder="chatgpt.com / lucky / 1.1.1.0/24" /></Field>
+          {type !== "FINAL" && type !== "MATCH" && (
+            <Field label="规则值"><input className={inputClass()} name="value" required defaultValue={initial.value} placeholder="chatgpt.com / lucky / 1.1.1.0/24" /></Field>
+          )}
+          {supportsNoResolve && (
+            <label className="flex items-center gap-2 text-sm">
+              <input name="noResolve" type="checkbox" defaultChecked={initial.noResolve} />
+              no-resolve（匹配 IP 时不主动解析域名）
+            </label>
+          )}
           <Field label="策略组">
             <select className={inputClass()} name="policyGroup" defaultValue={initial.policyGroup}>
-              {policyGroups.map((group) => <option key={group} value={group}>{group}</option>)}
+              {options.map((group) => <option key={group} value={group}>{group}</option>)}
             </select>
           </Field>
           <Field label="处理模式">

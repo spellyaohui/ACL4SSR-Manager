@@ -1,6 +1,8 @@
 import type { Profile } from "@prisma/client";
 import { Buffer } from "node:buffer";
+import { createHash } from "node:crypto";
 
+import { callbackBase, refreshForSubscription } from "./node-cache";
 import { env } from "./env";
 import { prisma } from "./db";
 import { ruleRecordToManaged } from "./prisma-mappers";
@@ -10,7 +12,6 @@ import {
   filterRulesetContent,
   formatInlineRuleset,
   parseRulesetRefs,
-  toClashType,
 } from "./rules/engine";
 import type { ExpandedUpstreamRule, ManagedRule, UpstreamRulesetRef } from "./rules/types";
 
@@ -21,12 +22,13 @@ export async function fetchTextWithTimeout(url: string, timeoutMs = 15000): Prom
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(url, {
+      cache: "no-store",
       signal: controller.signal,
       redirect: "follow",
       headers: { "User-Agent": "acl4ssr-rule-manager/0.1" },
     });
     if (!response.ok) {
-      throw new Error(`Fetch failed ${response.status} for ${url}`);
+      throw new Error(`上游请求失败（HTTP ${response.status}）`);
     }
     return await response.text();
   } finally {
@@ -94,9 +96,43 @@ export function parseCustomRulesetSlug(slug: string): string {
 export async function getRulesForProfile(profileId: string): Promise<ManagedRule[]> {
   const rules = await prisma.rule.findMany({
     where: { profileId, deletedAt: null },
-    orderBy: [{ priority: "asc" }, { createdAt: "asc" }],
+    orderBy: [{ priority: "asc" }, { createdAt: "asc" }, { id: "asc" }],
   });
   return rules.map(ruleRecordToManaged);
+}
+
+function isTerminal(rule: ManagedRule) {
+  return rule.type === "FINAL" || rule.type === "MATCH";
+}
+
+export async function getOutputRules(profileId: string): Promise<ManagedRule[]> {
+  const rules = await getRulesForProfile(profileId);
+  const normal: ManagedRule[] = [];
+  const terminal: ManagedRule[] = [];
+  for (const rule of rules) {
+    if (!rule.enabled || rule.mode === "DIAGNOSE") continue;
+    (isTerminal(rule) ? terminal : normal).push(rule);
+  }
+  return normal.concat(terminal);
+}
+
+function customSegments(rules: ManagedRule[]) {
+  const segments: { group: string; lines: string[] }[] = [];
+  for (const rule of rules) {
+    if (isTerminal(rule)) continue;
+    // 只合并相邻同组规则，否则 A/B/A 会变为 A/A/B，改变首次命中。
+    let segment = segments.at(-1);
+    if (segment?.group !== rule.policyGroup) {
+      segment = { group: rule.policyGroup, lines: [] };
+      segments.push(segment);
+    }
+    segment.lines.push(`${rule.type},${rule.value}${rule.noResolve ? ",no-resolve" : ""}`);
+  }
+  return segments;
+}
+
+function versionOf(data: unknown) {
+  return createHash("sha256").update(JSON.stringify(data)).digest("base64url");
 }
 
 export async function getExpandedUpstreamRules(profile: Profile): Promise<ExpandedUpstreamRule[]> {
@@ -118,19 +154,16 @@ export async function getExpandedUpstreamRules(profile: Profile): Promise<Expand
 
 export async function buildDynamicConfig(profile: Profile, publicBaseUrl: string): Promise<string> {
   const config = await getUpstreamConfig(profile);
-  const rules = await getRulesForProfile(profile.id);
-  const activeRules = rules.filter((rule) => rule.enabled && rule.mode !== "DIAGNOSE");
-  const hasFilters = activeRules.some((rule) => rule.mode === "FILTER");
+  const rules = await getOutputRules(profile.id);
+  const filters = rules.filter(rule => rule.mode === "FILTER").map(rule => [rule.type, rule.value, !!rule.noResolve]);
+  const filterVersion = filters.length ? versionOf(filters) : null;
   const refs = parseRulesetRefs(config);
   const refByRaw = new Map(refs.map((ref) => [ref.raw, ref]));
-  const normalRules = activeRules.filter((rule) => rule.type !== "FINAL" && rule.type !== "MATCH");
-  const terminalRules = activeRules.filter((rule) => rule.type === "FINAL" || rule.type === "MATCH");
-  const customGroups = [...new Set(normalRules.map((rule) => rule.policyGroup))];
   const customLines = [
-    ...customGroups.map((group) => (
-      `ruleset=${group},${publicBaseUrl}/custom-rulesets/${profile.token}/${makeCustomRulesetSlug(group)}`
+    ...customSegments(rules).map(({ group, lines }, index) => (
+      `ruleset=${group},${publicBaseUrl}/custom-rulesets/${profile.token}/${makeCustomRulesetSlug(group)}?part=${index}&v=${versionOf(lines)}`
     )),
-    ...terminalRules.map(formatInlineRuleset),
+    ...rules.filter(isTerminal).map(formatInlineRuleset),
   ];
   let inserted = false;
 
@@ -139,20 +172,15 @@ export async function buildDynamicConfig(profile: Profile, publicBaseUrl: string
     if (profile.nodeExcludeRegex?.trim() && trimmed.startsWith("exclude_remarks=")) {
       return `exclude_remarks=${profile.nodeExcludeRegex.trim()}`;
     }
+    const ref = refByRaw.get(trimmed);
+    const outputLine = ref && filterVersion && ref.source.startsWith("http")
+      ? `ruleset=${ref.group},${publicBaseUrl}/rulesets/${profile.token}/${makeRulesetSlug(ref)}?v=${versionOf([ref.source, filterVersion])}`
+      : line;
     if (!inserted && trimmed.startsWith("ruleset=")) {
       inserted = true;
-      const ref = refByRaw.get(trimmed);
-      const firstRuleLine = ref && hasFilters && ref.source.startsWith("http")
-        ? `ruleset=${ref.group},${publicBaseUrl}/rulesets/${profile.token}/${makeRulesetSlug(ref)}`
-        : line;
-      return [...customLines, firstRuleLine].join("\n");
+      return [...customLines, outputLine].join("\n");
     }
-    const ref = refByRaw.get(trimmed);
-    if (ref && hasFilters && ref.source.startsWith("http")) {
-      const slug = makeRulesetSlug(ref);
-      return `ruleset=${ref.group},${publicBaseUrl}/rulesets/${profile.token}/${slug}`;
-    }
-    return line;
+    return outputLine;
   });
 
   if (!inserted && customLines.length) {
@@ -179,20 +207,15 @@ export async function getFilteredRuleset(profile: Profile, slug: string): Promis
   return filterRulesetContent(content, rules);
 }
 
-export async function getCustomRuleset(profile: Profile, slug: string): Promise<string> {
+export async function getCustomRuleset(profile: Profile, slug: string, part: string | null = null): Promise<string> {
   const policyGroup = parseCustomRulesetSlug(slug);
-  const rules = await getRulesForProfile(profile.id);
-  const lines = rules
-    .filter((rule) => (
-      rule.enabled &&
-      rule.mode !== "DIAGNOSE" &&
-      rule.policyGroup === policyGroup &&
-      rule.type !== "FINAL" &&
-      rule.type !== "MATCH"
-    ))
-    .map((rule) => `${toClashType(rule.type)},${rule.value}`);
-
-  return lines.join("\n");
+  const segments = customSegments(await getOutputRules(profile.id));
+  if (part === null) {
+    return segments.filter(s => s.group === policyGroup).flatMap(s => s.lines).join("\n");
+  }
+  const segment = segments[Number(part)];
+  if (!/^\d+$/.test(part) || segment?.group !== policyGroup) throw new Error("Ruleset segment not found");
+  return segment.lines.join("\n");
 }
 
 export function applyProfileNodeFilters(
@@ -240,45 +263,6 @@ export function decodeSubscriptionBody(content: string): string {
   return trimmed;
 }
 
-export async function fetchRawNodeSources(profile: Profile): Promise<string> {
-  const sources = await prisma.profileSource.findMany({
-    where: { profileId: profile.id, enabled: true },
-    orderBy: [{ sortOrder: "asc" }, { createdAt: "asc" }],
-  });
-
-  const lines: string[] = [];
-  for (const source of sources) {
-    if (source.type === "SUBSCRIPTION") {
-      const body = await fetchTextWithTimeout(source.value.trim());
-      const decoded = decodeSubscriptionBody(body);
-      for (const line of decoded.split(/\r?\n/)) {
-        const normalized = line.trim();
-        if (normalized && !normalized.startsWith("#")) {
-          lines.push(normalized);
-        }
-      }
-      continue;
-    }
-
-    if (source.type === "BULK") {
-      for (const line of source.value.split(/\r?\n/)) {
-        const normalized = line.trim();
-        if (normalized && !normalized.startsWith("#")) {
-          lines.push(normalized);
-        }
-      }
-      continue;
-    }
-
-    const normalized = source.value.trim();
-    if (normalized) {
-      lines.push(normalized);
-    }
-  }
-
-  return lines.join("\n");
-}
-
 export function isClashSubscriptionContent(content: string): boolean {
   const trimmed = content.trim();
   return /^port\s*:/m.test(trimmed) || /(^|\n)proxies\s*:/m.test(trimmed);
@@ -292,121 +276,50 @@ export function countNodeLinks(content: string): number {
   }).length;
 }
 
-export async function profileHasClashYamlSubscription(profile: Profile): Promise<boolean> {
-  const sources = await prisma.profileSource.findMany({
-    where: { profileId: profile.id, enabled: true, type: "SUBSCRIPTION" },
-  });
-
-  for (const source of sources) {
-    const body = await fetchTextWithTimeout(source.value.trim());
-    const decoded = decodeSubscriptionBody(body);
-    if (isClashSubscriptionContent(decoded)) {
-      return true;
-    }
-  }
-
-  return false;
-}
-
-export async function fetchProfileNodeSource(profile: Profile): Promise<string> {
-  const raw = await fetchRawNodeSources(profile);
-  const rawLinks = countNodeLinks(raw);
-  const needsMixedConversion = await profileHasClashYamlSubscription(profile);
-
-  if (!needsMixedConversion && rawLinks > 0) {
-    return raw;
-  }
-
-  try {
-    const built = await buildNodeConverterRequest(profile);
-    const content = await fetchTextWithTimeout(built.url, 30000);
-    if (!isEmptyNodeConverterOutput(content)) {
-      const mixedLinks = countNodeLinks(content);
-      if (rawLinks > mixedLinks) {
-        return raw;
-      }
-      return content;
-    }
-  } catch {
-    // mixed 转换失败时回退到原始订阅内容
-  }
-
-  return raw;
-}
-
-export async function resolveSubconverterNodeSource(
-  profile: Profile,
-  publicBaseUrl: string,
-  sourcePayload: { raw: string },
-): Promise<string> {
-  const needsManagedNodes = await profileHasClashYamlSubscription(profile);
-  if (needsManagedNodes) {
-    return managedNodeSourceUrl(publicBaseUrl, profile.token);
-  }
-  return sourcePayload.raw;
+function sourceCacheUrl(token: string, source: { id: string; nodeVersion: string | null }) {
+  return `${managedNodeSourceUrl(callbackBase, token)}/${source.id}?v=${source.nodeVersion ?? 0}`;
 }
 
 export async function buildSubconverterRequest(
-  profile: Profile,
-  requestUrl: URL,
-  publicBaseUrl: string,
-): Promise<{ url: string; sourceItems: string[] }> {
-  const sources = await prisma.profileSource.findMany({
-    where: { profileId: profile.id },
-    orderBy: [{ sortOrder: "asc" }, { createdAt: "asc" }],
-  });
-  const sourcePayload = buildSourcePayload(sources.map((source) => ({
-    type: source.type,
-    value: source.value,
-    tag: source.tag,
-    enabled: source.enabled,
-    sortOrder: source.sortOrder,
+  profile: Profile, requestUrl: URL, refresh = false,
+) {
+  const query = { where: { profileId: profile.id, enabled: true }, omit: { nodeCache: true } as const,
+    orderBy: [{ sortOrder: "asc" as const }, { createdAt: "asc" as const }] };
+  let sources = await prisma.profileSource.findMany(query);
+  if (refresh && await refreshForSubscription(sources, profile.nodeExcludeRegex)) {
+    sources = await prisma.profileSource.findMany(query);
+  }
+  const inputs = sources.filter(s => s.type !== "SUBSCRIPTION" || s.nodeCachedAt || !refresh);
+  const payload = buildSourcePayload(inputs.map(s => ({
+    ...s, value: s.type === "SUBSCRIPTION"
+      ? sourceCacheUrl(profile.token, s) : s.value,
   })));
-
-  if (!sourcePayload.items.length) {
-    throw new Error("Profile has no enabled sources");
-  }
-
-  let params = new URLSearchParams(requestUrl.searchParams);
+  const params = applyProfileNodeFilters(requestUrl.searchParams, profile);
   params.set("target", params.get("target") || profile.defaultTarget || "clash");
-  params.set("url", await resolveSubconverterNodeSource(profile, publicBaseUrl, sourcePayload));
-  params.set("config", `${publicBaseUrl}/config/${profile.token}.ini`);
-  params = applyProfileNodeFilters(params, profile);
-
-  const upstreamUrl = new URL("/sub", env.SUBCONVERTER_URL);
-  for (const [key, value] of params.entries()) {
-    upstreamUrl.searchParams.set(key, value);
-  }
-
-  return { url: upstreamUrl.toString(), sourceItems: sourcePayload.items };
+  params.set("url", payload.raw);
+  const rules = await getOutputRules(profile.id);
+  const configVersion = versionOf([profile.updatedAt, rules.map(r => [r.type, r.value, r.policyGroup, r.mode, !!r.noResolve])]);
+  params.set("config", `${callbackBase}/config/${profile.token}.ini?v=${configVersion}`);
+  const url = new URL("/sub", env.SUBCONVERTER_URL);
+  url.search = params.toString();
+  return { url: url.toString(), sourceItems: payload.items, sources, configVersion, rules };
 }
 
-export async function buildNodeConverterRequest(profile: Profile): Promise<{ url: string; sourceItems: string[] }> {
+export async function fetchProfileNodeSource(profile: Profile): Promise<string> {
+  const built = await buildSubconverterRequest(profile, new URL("http://localhost/?target=mixed"), true);
+  if (!built.sourceItems.length) throw new Error("没有可用的节点缓存");
   const sources = await prisma.profileSource.findMany({
-    where: { profileId: profile.id },
-    orderBy: [{ sortOrder: "asc" }, { createdAt: "asc" }],
+    where: { profileId: profile.id, enabled: true }, orderBy: [{ sortOrder: "asc" }, { createdAt: "asc" }],
   });
-  const sourcePayload = buildSourcePayload(sources.map((source) => ({
-    type: source.type,
-    value: source.value,
-    tag: source.tag,
-    enabled: source.enabled,
-    sortOrder: source.sortOrder,
-  })));
-
-  if (!sourcePayload.items.length) {
-    throw new Error("Profile has no enabled sources");
-  }
-
-  let params = new URLSearchParams();
-  params.set("target", "mixed");
-  params.set("url", sourcePayload.raw);
-  params = applyProfileNodeFilters(params, profile);
-
-  const upstreamUrl = new URL("/sub", env.SUBCONVERTER_URL);
-  for (const [key, value] of params.entries()) {
-    upstreamUrl.searchParams.set(key, value);
-  }
-
-  return { url: upstreamUrl.toString(), sourceItems: sourcePayload.items };
+  const bodies = await Promise.all(sources.map(async source => {
+    if (source.type !== "SUBSCRIPTION") return source.value;
+    if (!source.nodeCache) return "";
+    if (!isClashSubscriptionContent(source.nodeCache)) return decodeSubscriptionBody(source.nodeCache);
+    const url = new URL(built.url);
+    url.searchParams.set("url", sourceCacheUrl(profile.token, source));
+    const converted = await fetchTextWithTimeout(url.toString(), 30000);
+    if (!countNodeLinks(converted)) throw new Error("未生成可用节点");
+    return decodeSubscriptionBody(converted);
+  }));
+  return bodies.filter(Boolean).join("\n");
 }

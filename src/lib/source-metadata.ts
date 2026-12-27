@@ -79,14 +79,14 @@ export function buildSubscriptionUserInfoHeader(sources: Pick<ProfileSource, "la
   ].filter(Boolean).join("; ");
 }
 
-function shouldRefreshSource(source: ProfileSource, force: boolean): boolean {
-  if (source.type !== "SUBSCRIPTION" || !source.enabled) return false;
+function shouldRefreshSource(source: Omit<ProfileSource, "nodeCache">, force: boolean): boolean {
+  if (source.manualUpdate || source.type !== "SUBSCRIPTION" || !source.enabled) return false;
   if (!/^https?:\/\//i.test(source.value.trim())) return false;
   if (force || !source.lastCheckedAt) return true;
   return Date.now() - source.lastCheckedAt.getTime() > METADATA_TTL_MS;
 }
 
-async function fetchSubscriptionStatus(source: ProfileSource): Promise<SourceStatus> {
+async function fetchSubscriptionStatus(source: Omit<ProfileSource, "nodeCache">): Promise<SourceStatus> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 7000);
   try {
@@ -117,12 +117,14 @@ async function fetchSubscriptionStatus(source: ProfileSource): Promise<SourceSta
   }
 }
 
-export async function refreshSourceMetadata(sources: ProfileSource[], force = false): Promise<void> {
+export async function refreshSourceMetadata(sources: Omit<ProfileSource, "nodeCache">[], force = false): Promise<void> {
   const targets = sources.filter((source) => shouldRefreshSource(source, force));
   await Promise.all(targets.map(async (source) => {
     const status = await fetchSubscriptionStatus(source);
-    await prisma.profileSource.update({
-      where: { id: source.id },
+    const previous = parseStoredSourceStatus(source.lastStatus)?.userInfo;
+    if (!status.userInfo && previous) status.userInfo = previous;
+    await prisma.profileSource.updateMany({
+      where: { id: source.id, value: source.value, manualUpdate: false, lastCheckedAt: source.lastCheckedAt },
       data: {
         lastStatus: JSON.stringify(status),
         lastCheckedAt: new Date(status.checkedAt),
@@ -136,18 +138,8 @@ export async function getProfileSubscriptionUserInfoHeader(profileId: string): P
     where: { id: profileId },
     select: { subscriptionInfoSourceId: true },
   });
-  const sources = await prisma.profileSource.findMany({
-    where: {
-      profileId,
-      type: "SUBSCRIPTION",
-      enabled: true,
-      ...(profile?.subscriptionInfoSourceId ? { id: profile.subscriptionInfoSourceId } : {}),
-    },
-  });
-
-  await refreshSourceMetadata(sources);
-
   const refreshedSources = await prisma.profileSource.findMany({
+    select: { lastStatus: true },
     where: {
       profileId,
       type: "SUBSCRIPTION",
