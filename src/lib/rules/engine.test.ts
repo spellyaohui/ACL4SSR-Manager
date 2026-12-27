@@ -200,6 +200,14 @@ describe("remote ruleset parse and dedupe", () => {
     ["IP-CIDR6,2001:db8::/49", "IP-CIDR6,2001:db8::/48"],
     ["GEOIP,CN", "IP-CIDR,192.0.2.0/24"],
     ["IP-CIDR6,2001:db8::/48", "GEOIP,CN"],
+    ["DOMAIN,api.example.com", "IP-CIDR,192.0.2.0/24"],
+    ["DOMAIN-SUFFIX,example.com", "IP-CIDR6,2001:db8::/32"],
+    ["DOMAIN-KEYWORD,api", "GEOIP,CN"],
+    ["PROCESS-NAME,browser", "IP-CIDR,192.0.2.0/24"],
+    ["PROCESS-NAME,browser", "GEOIP,CN"],
+    ["IP-CIDR,192.0.2.0/24", "PROCESS-NAME,browser"],
+    ["DOMAIN,api.test", "PROCESS-NAME,browser"],
+    ["FINAL", "PROCESS-NAME,browser"],
   ])("keeps %s from being shadowed by a later same-group %s", (earlier, target) => {
     const refs = parseRulesetRefs("ruleset=OTHER,a\nruleset=AI,b\nruleset=OTHER,c");
     const remoteRules = parseRulesetLines(target, { policyGroup: "AI" }).rules;

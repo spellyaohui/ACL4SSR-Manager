@@ -339,9 +339,10 @@ export function createRuleDiagnoser(expandedRules: ExpandedUpstreamRule[]) {
   const children = new Map<string, number[]>();
   const keywords: number[] = [];
   const domains: number[] = [];
-  const ipv4: number[] = [];
-  const ipv6: number[] = [];
-  const contextRules: number[] = [];
+  const beforeDomain: number[] = [];
+  const beforeProcess: number[] = [];
+  const beforeIPv4: number[] = [];
+  const beforeIPv6: number[] = [];
   // 任意目标策略组只需查首条和首条不同组的候选规则。
   function remember(indices: number[], i: number) {
     if (!indices.length || (indices.length === 1 && ordered[indices[0]].group !== ordered[i].group)) indices.push(i);
@@ -350,9 +351,11 @@ export function createRuleDiagnoser(expandedRules: ExpandedUpstreamRule[]) {
     const type = rule.type === "FINAL" ? "MATCH" : rule.type;
     const value = values[i];
     const key = `${type}|${value}`;
-    if (!type.startsWith("DOMAIN")) remember(contextRules, i);
-    if (type === "IP-CIDR" || type === "GEOIP") remember(ipv4, i);
-    if (type === "IP-CIDR6" || type === "GEOIP") remember(ipv6, i);
+    // 同一连接可同时匹配域名、进程和 IP。仅排除已单独处理或确定互斥的类型。
+    if (!type.startsWith("DOMAIN")) remember(beforeDomain, i);
+    if (type !== "PROCESS-NAME") remember(beforeProcess, i);
+    if (type !== "IP-CIDR6") remember(beforeIPv4, i);
+    if (type !== "IP-CIDR") remember(beforeIPv6, i);
     if (first.has(key)) return;
     first.set(key, i);
     if (type === "DOMAIN-KEYWORD") keywords.push(i);
@@ -388,11 +391,10 @@ export function createRuleDiagnoser(expandedRules: ExpandedUpstreamRule[]) {
       }
     }
     const conflicts = (i: number) => i < match && ordered[i].group !== rule.policyGroup;
-    // 域名也可能先被 IP、进程或终止规则截获，不能仅凭后面的同组域名判定完整覆盖。
-    if (type.startsWith("DOMAIN") && contextRules.some(conflicts)) uncertain = true;
-    // 不展开地址段或 GEOIP 数据库，先前异组规则可能覆盖部分地址时保留远程规则。
-    if ((type === "IP-CIDR" || type === "GEOIP") && ipv4.some(conflicts)) uncertain = true;
-    if ((type === "IP-CIDR6" || type === "GEOIP") && ipv6.some(conflicts)) uncertain = true;
+    if (type.startsWith("DOMAIN") && beforeDomain.some(conflicts)) uncertain = true;
+    if (type === "PROCESS-NAME" && beforeProcess.some(conflicts)) uncertain = true;
+    if ((type === "IP-CIDR" || type === "GEOIP" || type === "MATCH") && beforeIPv4.some(conflicts)) uncertain = true;
+    if ((type === "IP-CIDR6" || type === "GEOIP" || type === "MATCH") && beforeIPv6.some(conflicts)) uncertain = true;
     if (type === "DOMAIN-SUFFIX") {
       match = children.get(value)?.find(conflicts) ?? match;
     } else if (type === "DOMAIN-KEYWORD") {
