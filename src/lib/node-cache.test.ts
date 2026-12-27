@@ -11,6 +11,13 @@ const links = "anytls://user@example.com:8443#test";
 afterEach(() => { vi.unstubAllGlobals(); vi.resetAllMocks(); });
 
 describe("subscription snapshots", () => {
+  it.each(["# generated subscription", "#!MANAGED-CONFIG https://example.org/profile", "; generated"])(
+    "accepts a Surge file behind a header (%s)", header => {
+      const profile = "[Proxy]\r\nsample = ss, server.test, 443, encrypt-method=aes-128-gcm, password=test";
+      expect(subscriptionPayload(header + "\r\n\r\n" + profile)).toBe(profile);
+    },
+  );
+
   it("normalizes plain and base64 links and strips unrelated Clash settings", () => {
     const encoded = Buffer.from(links).toString("base64");
     expect(subscriptionPayload(links)).toBe(encoded);

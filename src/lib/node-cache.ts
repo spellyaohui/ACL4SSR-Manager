@@ -29,7 +29,7 @@ export function clashProxies(body: string, requireRules = false) {
 }
 
 export function subscriptionPayload(text: string): string {
-  const body = text.trim();
+  const body = text.trim().replace(/^(?:(?:#|;|\/\/)[^\r\n]*(?:\r?\n|$)\s*)+/, "");
   // Keep converter-supported structured formats intact until validation.
   if (body.startsWith("{") || body.startsWith("[")) {
     if (/^\[Proxy\]/im.test(body)) return body;

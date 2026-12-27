@@ -22,7 +22,7 @@ const config = [
 const subscription = ["Good", "Expired"].map(n =>
   "trojan://sample@proxy.example.org:443#" + n).join("\n");
 const fixture = {
-  "/structured": "[Proxy]\nTwo = ss, proxy.example.org, 442, encrypt-method=aes-128-gcm, password=test\nWaitExpired = ss, proxy.example.org, 441, encrypt-method=aes-128-gcm, password=test\n",
+  "/structured": "#!MANAGED-CONFIG http://fixture/structured\n# generated\n[Proxy]\nTwo = ss, proxy.example.org, 442, encrypt-method=aes-128-gcm, password=test\nWaitExpired = ss, proxy.example.org, 441, encrypt-method=aes-128-gcm, password=test\n",
   "/base.ini": config,
   "/nodes": Buffer.from(subscription).toString("base64"),
   "/upstream.list": "DOMAIN-SUFFIX,example.org\n",

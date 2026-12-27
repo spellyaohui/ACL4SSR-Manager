@@ -182,6 +182,19 @@ describe("source payloads", () => {
 });
 
 describe("remote ruleset parse and dedupe", () => {
+  it.each(["GEOIP,CN", "IP-CIDR,192.0.2.0/24", "IP-CIDR6,2001:db8::/32", "PROCESS-NAME,browser"])(
+    "retains domain overrides if an earlier runtime rule %s might apply", earlier => {
+      const refs = parseRulesetRefs("ruleset=DIRECT,a\nruleset=AI,b");
+      const upstreamRules = [
+        ...expandRulesetContent(refs[0], earlier),
+        ...expandRulesetContent(refs[1], "DOMAIN-SUFFIX,example.com\nDOMAIN-KEYWORD,example"),
+      ];
+      const { rules: remoteRules } = parseRulesetLines(
+        "DOMAIN,api.example.com\nDOMAIN-SUFFIX,example.com\nDOMAIN-KEYWORD,example", { policyGroup: "AI" });
+      expect(dedupeRemoteRulesetRules({ remoteRules, existingRules: [], upstreamRules }).toApply).toEqual(remoteRules);
+    },
+  );
+
   it.each([
     ["IP-CIDR,192.0.2.0/25", "IP-CIDR,192.0.2.0/24"],
     ["IP-CIDR6,2001:db8::/49", "IP-CIDR6,2001:db8::/48"],
